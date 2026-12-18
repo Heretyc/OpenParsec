@@ -466,6 +466,14 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		)
 		NotificationCenter.default.addObserver(self, selector: #selector(sceneDidBecomeActive(_:)),
 			name: UIScene.didActivateNotification, object: nil)
+		for name in [Notification.Name.GCKeyboardDidConnect, .GCKeyboardDidDisconnect] {
+			NotificationCenter.default.addObserver(self, selector: #selector(hardwareKeyboardAvailabilityChanged),
+				name: name, object: nil)
+		}
+	}
+
+	@objc private func hardwareKeyboardAvailabilityChanged() {
+		DispatchQueue.main.async { [weak self] in self?.reconcilePostureKeyboard() }
 	}
 
 	override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
@@ -584,7 +592,9 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		guard let pixels = StreamViewport.pixelSize(size, scale: scale) else { return }
 		ParsecResolution.updateClientResolution(width: Int(pixels.width), height: Int(pixels.height))
 		resolutionUpdate.schedule { [weak self] in
-			guard let self = self, self.streamIsActive else { return }
+			guard let self = self, self.isStreamVisible,
+				self.view.window?.windowScene?.activationState == .foregroundActive,
+				ParsecBackgroundManager.shared.hasActiveConnection else { return }
 			let rate = SettingsHandler.frameRate
 			let rateChanged = SettingsHandler.preferredFramesPerSecond == 0 &&
 				self.lastDisplayRate != nil && self.lastDisplayRate != rate

@@ -14,7 +14,7 @@ struct ContentView: View {
 	let defaultTransition = AnyTransition.move(edge: .trailing)
 
 	var body: some View {
-		ZStack {
+		DesktopCanvas {
 			switch curView {
 				case .login:
 					LoginView(self)

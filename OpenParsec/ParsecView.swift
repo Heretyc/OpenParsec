@@ -294,6 +294,8 @@ struct MenuRowsHeightKey: PreferenceKey {
 }
 
 struct ParsecView: View {
+	@ObservedObject private var workspace = DesktopWorkspace.shared
+	@State private var addingDesktop = false
 	var controller: ContentView?
 
 	@State var showDCAlert: Bool = false
@@ -554,7 +556,17 @@ struct ParsecView: View {
 				if muted { CParsec.pause(video: false, audio: true) }
 			}
 		}
-		.onAppear(perform: post)
+		.onAppear {
+			workspace.primaryController = parsecViewController
+			post()
+			parsecViewController.setWorkspaceFocus(workspace.focus == nil)
+		}
+		.onChange(of: workspace.focus) { focus in
+			parsecViewController.setWorkspaceFocus(focus == nil && !addingDesktop)
+		}
+		.sheet(isPresented: $addingDesktop, onDismiss: {
+			parsecViewController.setWorkspaceFocus(workspace.focus == nil)
+		}) { DesktopChooser() }
 		.onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("ParsecBackgroundDisconnect"))) { _ in
 			if #available(iOS 15.0, *) {
 				if PictureInPictureManager.shared.isPiPActive {
@@ -585,6 +597,14 @@ struct ParsecView: View {
 		VStack(spacing: 3) {
 			ScrollView {
 				VStack(spacing: 3) {
+					Button {
+						showMenu = false
+						parsecViewController.setWorkspaceFocus(false)
+						addingDesktop = true
+					} label: {
+						Label("Add Desktop", systemImage: "plus.rectangle.on.rectangle")
+							.frame(maxWidth: .infinity, minHeight: 44)
+					}
 					Button(action: disableOverlay) {
 						Text("Hide Buttons")
 							.padding(8)
@@ -973,6 +993,7 @@ struct ParsecView: View {
 	}*/
 
 	func disconnect(isBackgroundDisconnect: Bool = false) {
+		workspace.primaryID = nil
 		appNote("[stream] disconnect\(isBackgroundDisconnect ? " in the background" : "")")
 		if !isBackgroundDisconnect {
 			ParsecBackgroundManager.shared.endSession()

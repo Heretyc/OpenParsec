@@ -310,15 +310,29 @@ struct MainView: View {
 									.font(.system(size: 16, weight: .medium))
 									.multilineTextAlignment(.center)
 									.opacity(0.5)
-								Button(action: { connectTo(i) }) {
-									Text("Connect")
-										.lineLimit(1)
-										.fixedSize()
-										.foregroundColor(.white)
-										.padding(.horizontal, 28)
-										.frame(minHeight: 44)
-										.background(Color("AccentColor"))
-										.cornerRadius(8)
+								HStack(spacing: 12) {
+									Button(action: { connectTo(i) }) {
+										Text("Connect")
+											.lineLimit(1)
+											.fixedSize()
+											.foregroundColor(.white)
+											.padding(.horizontal, 28)
+											.frame(minHeight: 44)
+											.background(Color("AccentColor"))
+											.cornerRadius(8)
+									}
+									Menu {
+										Button { DesktopWorkspace.shared.openSplit(i) } label: {
+											Label("Split Here", systemImage: "rectangle.split.2x1")
+										}.disabled(DesktopWorkspace.shared.split != nil)
+										if UIApplication.shared.supportsMultipleScenes {
+											Button { DesktopWorkspace.shared.openWindow(i) } label: {
+												Label("New Window", systemImage: "plus.rectangle.on.rectangle")
+											}
+										}
+									} label: {
+										Image(systemName: "ellipsis.circle").font(.title2).frame(width: 44, height: 44)
+									}.accessibilityLabel("More connection options")
 								}
 							}
 
@@ -436,6 +450,7 @@ struct MainView: View {
 		lastHostShown = ParsecBackgroundManager.shared.lastPeerId != nil ? ParsecBackgroundManager.shared.lastHostname : nil
 		if hosts.isEmpty && !MainView.lastHosts.isEmpty {
 			hosts = MainView.lastHosts
+			DesktopWorkspace.shared.hosts = hosts
 			hostCountStr = hostCountText(hosts.count)
 			refreshTime = MainView.lastRefreshTime
 		}
@@ -536,6 +551,7 @@ struct MainView: View {
 								if lastHostShown != nil { lastHostShown = current.hostname }
 							}
 
+							DesktopWorkspace.shared.hosts = hosts
 							hostCountStr = hostCountText(hosts.count)
 
 							let formatter = DateFormatter()
@@ -659,6 +675,12 @@ struct MainView: View {
 	}
 
 	func connectTo(_ who: IdentifiableHostInfo, retried: Bool = false) {
+		let workspace = DesktopWorkspace.shared
+		guard workspace.available(who) || workspace.primaryID == who.id else {
+			baseAlertText = "This computer is already open in another desktop."
+			showBaseAlert = true
+			return
+		}
 		showConnectionHelp = false
 		if NetworkWatcher.shared.noNetwork {
 			appNote("[connect] no network, not trying")
@@ -680,6 +702,8 @@ struct MainView: View {
 
 		pollTimer?.invalidate()
 		pollTimer = nil
+		workspace.primaryID = who.id
+		workspace.focus = nil
 		CParsec.initialize()
 		DataManager.model.reset()
 		ParsecBackgroundManager.shared.reconnectAttempts = 0
@@ -754,6 +778,7 @@ struct MainView: View {
 				c.setView(.parsec)
 			}
 		} else {
+			DesktopWorkspace.shared.primaryID = nil
 			CParsec.disconnect()
 			baseAlertText = status.connectionMessage(connecting: true)
 			showConnectionHelp = status.isLocalNetworkFailure
@@ -764,6 +789,7 @@ struct MainView: View {
 	}
 
 	func retryOrGiveUp(_ who: IdentifiableHostInfo) {
+		DesktopWorkspace.shared.primaryID = nil
 		pollTimer?.invalidate()
 		CParsec.disconnect()
 		if !retryingConnect {
@@ -780,6 +806,7 @@ struct MainView: View {
 	}
 
 	func cancelConnection() {
+		DesktopWorkspace.shared.primaryID = nil
 		pendingConnection = nil
 		appNote("[connect] cancelled")
 		withAnimation {
@@ -794,6 +821,7 @@ struct MainView: View {
 	}
 
 	func logout() {
+		DesktopWorkspace.shared.signOut()
 		MainView.lastHosts = []
 		MainView.lastRefreshTime = ""
 		removeFromKeychain(key: GLBDataModel.shared.SessionKeyChainKey)

@@ -46,11 +46,12 @@
 	<key>NSUserActivityTypes</key>
 	<array>
 		<string>com.aigch.OpenParsec.reconnect</string>
+		<string>com.aigch.OpenParsec.desktop</string>
 	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
-		<false/>
+		<true/>
 		<key>UISceneConfigurations</key>
 		<dict>
 			<key>UIWindowSceneSessionRoleApplication</key>
