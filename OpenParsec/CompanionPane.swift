@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import MetalKit
+import ParsecSDK
 
 struct CompanionPane: View {
 	let host: IdentifiableHostInfo
@@ -68,6 +69,17 @@ struct CompanionPane: View {
 					.cornerRadius(12)
 					.padding()
 				}
+				if session.blocked {
+					Text("The host is using this desktop")
+						.font(.callout)
+						.foregroundColor(.white)
+						.padding(12)
+						.background(Color.black.opacity(0.8))
+						.cornerRadius(10)
+						.padding()
+						.frame(maxHeight: .infinity, alignment: .top)
+						.allowsHitTesting(false)
+				}
 			}
 			.background(Color.black)
 			.clipped()
@@ -82,9 +94,9 @@ struct CompanionPane: View {
 	private var connectionMessage: String? {
 		switch session.phase {
 		case .idle: return "Preparing " + host.hostname
-		case .connecting: return "Connecting to " + host.hostname
+		case .connecting: return (session.waitingForApproval ? "Waiting for approval from " : "Connecting to ") + host.hostname
 		case .connected: return nil
-		case .failed(let code): return "Connection failed (\(code))"
+		case .failed(let code): return ParsecStatus(rawValue: code).readable(connecting: true)
 		}
 	}
 }
@@ -226,11 +238,11 @@ private final class CompanionViewController: UIViewController {
 		let preferred = SettingsHandler.preferredFramesPerSecond
 		let fps = preferred == 0 ? maximum : min(max(1, preferred), maximum)
 		surface.preferredFramesPerSecond = fps
-		surface.isPaused = !running
 		if activityChanged || (running && fps != lastFrameRate) {
 			if lastRunning == true && running { stopRenderer() }
 			renderer?.setRunning(running, layer: surface.layer as? CAMetalLayer, fps: fps)
 		}
+		surface.isPaused = !running
 		lastRunning = running
 		lastFrameRate = fps
 	}
@@ -444,6 +456,9 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 
 	private lazy var keyToolbar: UIView = {
 		let bar = UIInputView(frame: CGRect(x: 0, y: 0, width: 0, height: 44), inputViewStyle: .keyboard)
+		let scroll = UIScrollView()
+		scroll.showsHorizontalScrollIndicator = false
+		scroll.translatesAutoresizingMaskIntoConstraints = false
 		let row = UIStackView()
 		row.axis = .horizontal
 		row.distribution = .fillEqually
@@ -452,16 +467,23 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 			let button = UIButton(type: .system)
 			button.setTitle(title, for: .normal)
 			button.tag = Int(code)
+			button.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
 			button.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
 			button.addTarget(self, action: #selector(toolbarKey(_:)), for: .touchUpInside)
 			row.addArrangedSubview(button)
 		}
-		bar.addSubview(row)
+		scroll.addSubview(row)
+		bar.addSubview(scroll)
 		NSLayoutConstraint.activate([
-			row.leadingAnchor.constraint(equalTo: bar.leadingAnchor),
-			row.trailingAnchor.constraint(equalTo: bar.trailingAnchor),
-			row.topAnchor.constraint(equalTo: bar.topAnchor),
-			row.heightAnchor.constraint(equalToConstant: 44)
+			scroll.leadingAnchor.constraint(equalTo: bar.leadingAnchor),
+			scroll.trailingAnchor.constraint(equalTo: bar.trailingAnchor),
+			scroll.topAnchor.constraint(equalTo: bar.topAnchor),
+			scroll.heightAnchor.constraint(equalToConstant: 44),
+			row.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+			row.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+			row.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+			row.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+			row.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor)
 		])
 		return bar
 	}()
@@ -483,8 +505,11 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 	private func releaseModifiers() {
 		for code in heldModifiers { session?.key(code: code, pressed: false) }
 		heldModifiers.removeAll()
-		for row in keyToolbar.subviews {
-			for button in row.subviews { button.backgroundColor = .clear }
-		}
+		clearModifierButtons(in: keyToolbar)
+	}
+
+	private func clearModifierButtons(in view: UIView) {
+		if let button = view as? UIButton { button.backgroundColor = .clear }
+		for child in view.subviews { clearModifierButtons(in: child) }
 	}
 }

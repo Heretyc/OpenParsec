@@ -21,17 +21,49 @@ struct CompanionCursor {
 
 private final class CompanionSDKStorage {
 	let lock = NSLock()
+	private let polling = NSCondition()
 	var handle: OpaquePointer?
+	private var activePolls = 0
+	private var closing = false
 
-	deinit {
+	func pollFrame(_ timeout: UInt32, callback: ParsecFrameCallback, opaque: UnsafeRawPointer) -> ParsecStatus {
+		polling.lock()
+		guard !closing, let handle = handle else { polling.unlock(); return PARSEC_NOT_RUNNING }
+		activePolls += 1
+		polling.unlock()
+		let status = ParsecClientPollFrame(handle, 0, callback, timeout, opaque)
+		polling.lock()
+		activePolls -= 1
+		if activePolls == 0 { polling.broadcast() }
+		polling.unlock()
+		return status
+	}
+
+	// The session lock excludes other control calls while polling finishes.
+	func destroyHandle() {
+		polling.lock()
+		closing = true
+		while activePolls > 0 { polling.wait() }
 		if let handle = handle {
 			ParsecClientDisconnect(handle)
 			ParsecDestroy(handle)
 		}
+		handle = nil
+		closing = false
+		polling.unlock()
 	}
+
+	func install(_ handle: OpaquePointer?) {
+		polling.lock()
+		self.handle = handle
+		polling.unlock()
+	}
+
+	deinit { destroyHandle() }
 }
 
-// SDK calls are serialized per connection. No account or desktop state is copied
+// Control calls are serialized per connection. Frame polling uses a separate
+// lifetime barrier so input never waits for a video timeout. No account or desktop state is copied
 // to the primary session's model, clipboard, audio engine or input observers.
 final class CompanionSession: ObservableObject {
 	let hostID: String
@@ -39,6 +71,7 @@ final class CompanionSession: ObservableObject {
 	@Published private(set) var cursor = CompanionCursor()
 	@Published private(set) var hostSize = CGSize(width: 1920, height: 1080)
 	@Published private(set) var blocked = false
+	@Published private(set) var waitingForApproval = false
 
 	private let storage = CompanionSDKStorage()
 	private var lock: NSLock { storage.lock }
@@ -46,7 +79,7 @@ final class CompanionSession: ObservableObject {
 	private var timer: DispatchSourceTimer?
 	private var handle: OpaquePointer? {
 		get { storage.handle }
-		set { storage.handle = newValue }
+		set { storage.install(newValue) }
 	}
 	private weak var renderer: ParsecMetalRenderer?
 	private var generation = 0
@@ -66,12 +99,17 @@ final class CompanionSession: ObservableObject {
 	private let wantsH265: Bool
 	private let preferredBitrate: Int
 	private let preferredFPS: Int
+	private let preferredResolution: ParsecResolution
+	private var connectElapsed: TimeInterval = 0
+	private var approvalElapsed: TimeInterval = 0
+	private var lastPollAt = CACurrentMediaTime()
 
 	init(hostID: String) {
 		self.hostID = hostID
 		wantsH265 = SettingsHandler.decoder == .h265
 		preferredBitrate = SettingsHandler.bitrate
 		preferredFPS = SettingsHandler.preferredFramesPerSecond
+		preferredResolution = SettingsHandler.resolution
 	}
 
 	deinit { stop() }
@@ -79,10 +117,7 @@ final class CompanionSession: ObservableObject {
 	func makeRenderer(device: MTLDevice, updateImage: @escaping () -> Void = {}) -> ParsecMetalRenderer? {
 		let storage = self.storage
 		let source = ParsecMetalSource(pollFrame: { [storage] timeout, callback, opaque in
-			storage.lock.lock()
-			defer { storage.lock.unlock() }
-			guard let sdk = storage.handle else { return PARSEC_NOT_RUNNING }
-			return ParsecClientPollFrame(sdk, 0, callback, timeout, opaque)
+			storage.pollFrame(timeout, callback: callback, opaque: opaque)
 		}, setDimensions: { [weak self] width, height, scale in
 			self?.resize(points: CGSize(width: width, height: height), scale: scale)
 		}, receivedFrame: { _, _ in }, publishStats: { _, _ in },
@@ -96,17 +131,21 @@ final class CompanionSession: ObservableObject {
 		lock.lock()
 		if let handle = handle {
 			let status = ParsecClientGetStatus(handle, nil)
-			if status == PARSEC_OK || status == PARSEC_CONNECTING { lock.unlock(); return }
-			ParsecClientDisconnect(handle)
-			ParsecDestroy(handle)
-			self.handle = nil
+			if status == PARSEC_OK || status == PARSEC_CONNECTING || status == CONNECT_WRN_APPROVAL { lock.unlock(); return }
+			releaseInput(handle)
+			storage.destroyHandle()
 		}
+		timer?.cancel()
+		timer = nil
 		generation += 1
 		let current = generation
 		hostConfig = nil
 		hadConnection = false
 		paused = false
 		lastStatus = PARSEC_CONNECTING
+		connectElapsed = 0
+		approvalElapsed = 0
+		lastPollAt = CACurrentMediaTime()
 		var reserved = Array("{\"ssHost\":\"kessel-ws.parsec.app\"}".utf8)
 		reserved.append(0)
 		var newHandle: OpaquePointer?
@@ -123,44 +162,45 @@ final class CompanionSession: ObservableObject {
 		let result = ParsecClientConnect(sdk, &config, NetworkHandler.clinfo?.session_id, hostID)
 		setDimensions(sdk)
 		lock.unlock()
-		if result != PARSEC_OK && result != PARSEC_CONNECTING {
+		if result != PARSEC_OK && result != PARSEC_CONNECTING && result != CONNECT_WRN_APPROVAL {
 			publish(current) { $0.phase = .failed(Int32(result.rawValue)) }
 			return
 		}
-		publish(current) { $0.phase = .connecting }
+		publish(current) { $0.phase = .connecting; $0.waitingForApproval = result == CONNECT_WRN_APPROVAL }
 		startEvents()
 	}
 
 	func stop() {
 		// Stop frame polling before destroying the instance the callback uses.
 		renderer?.setRunning(false, layer: nil, fps: 60)
+		lock.lock()
 		timer?.cancel()
 		timer = nil
 		resizeWork?.cancel()
 		resizeWork = nil
-		lock.lock()
 		generation += 1
 		let current = generation
 		resizeRevision += 1
 		if let handle = handle {
 			releaseInput(handle)
-			ParsecClientDisconnect(handle)
-			ParsecDestroy(handle)
+			storage.destroyHandle()
 		}
 		handle = nil
 		pointer = CompanionCursor()
 		hostConfig = nil
 		hadConnection = false
 		lock.unlock()
-		publish(current) { $0.phase = .idle; $0.cursor = CompanionCursor(); $0.blocked = false }
+		publish(current) { $0.phase = .idle; $0.cursor = CompanionCursor(); $0.blocked = false; $0.waitingForApproval = false }
 	}
 
 	func setPaused(_ paused: Bool) {
 		withHandle(()) { sdk in
+			guard self.paused != paused else { return }
 			self.paused = paused
 			if paused { releaseInput(sdk) }
 			// The second desktop stays silent so the selected desktop owns audio.
 			ParsecClientPause(sdk, paused, true)
+			if !paused { updateHostConfig(sdk) }
 		}
 	}
 
@@ -179,7 +219,6 @@ final class CompanionSession: ObservableObject {
 		resizeRevision += 1
 		let revision = resizeRevision
 		let current = generation
-		lock.unlock()
 		resizeWork?.cancel()
 		let work = DispatchWorkItem { [weak self] in
 			guard let self = self else { return }
@@ -190,12 +229,14 @@ final class CompanionSession: ObservableObject {
 			self.updateHostConfig(handle)
 		}
 		resizeWork = work
+		lock.unlock()
 		events.asyncAfter(deadline: .now() + 0.25, execute: work)
 	}
 
 	func move(to point: CGPoint) {
 		guard point.x.isFinite, point.y.isFinite else { return }
 		withHandle(()) { sdk in
+			guard !paused else { return }
 			let position = CGPoint(x: min(max(point.x, 0), viewport.width), y: min(max(point.y, 0), viewport.height))
 			let delta = CGPoint(x: position.x - pointer.position.x, y: position.y - pointer.position.y)
 			pointer.position = position
@@ -206,6 +247,7 @@ final class CompanionSession: ObservableObject {
 	func move(by delta: CGPoint) {
 		guard delta.x.isFinite, delta.y.isFinite else { return }
 		withHandle(()) { sdk in
+			guard !paused else { return }
 			pointer.position = CGPoint(x: min(max(pointer.position.x + delta.x, 0), viewport.width),
 				y: min(max(pointer.position.y + delta.y, 0), viewport.height))
 			sendMotion(sdk, point: pointer.relative ? delta : pointer.position, relative: pointer.relative)
@@ -214,6 +256,7 @@ final class CompanionSession: ObservableObject {
 
 	func click(button: UInt32, pressed: Bool) {
 		withHandle(()) { sdk in
+			guard !paused || !pressed else { return }
 			if pressed { heldButtons.insert(button) } else { heldButtons.remove(button) }
 			var message = ParsecMessage()
 			message.type = MESSAGE_MOUSE_BUTTON
@@ -225,6 +268,7 @@ final class CompanionSession: ObservableObject {
 
 	func scroll(x: Int32, y: Int32) {
 		withHandle(()) { sdk in
+			guard !paused else { return }
 			var message = ParsecMessage()
 			message.type = MESSAGE_MOUSE_WHEEL
 			message.mouseWheel.x = x
@@ -235,6 +279,7 @@ final class CompanionSession: ObservableObject {
 
 	func key(code: UInt32, pressed: Bool) {
 		withHandle(()) { sdk in
+			guard !paused || !pressed else { return }
 			if pressed { heldKeys.insert(code) } else { heldKeys.remove(code) }
 			sendKey(sdk, code: code, pressed: pressed)
 		}
@@ -258,6 +303,7 @@ final class CompanionSession: ObservableObject {
 			}
 			guard let key = code else { continue }
 			withHandle(()) { sdk in
+				guard !paused else { return }
 				let shiftAlreadyHeld = heldKeys.contains(225) || heldKeys.contains(229)
 				if shift && !shiftAlreadyHeld { sendKey(sdk, code: 225, pressed: true) }
 				sendKey(sdk, code: key.rawValue, pressed: true)
@@ -278,6 +324,10 @@ final class CompanionSession: ObservableObject {
 
 	private func clientConfig() -> ParsecClientConfig {
 		var config = ParsecClientConfig()
+		if preferredResolution != .client && preferredResolution != .host {
+			config.video.0.resolutionX = Int32(preferredResolution.width)
+			config.video.0.resolutionY = Int32(preferredResolution.height)
+		}
 		config.video.0.decoderIndex = 1
 		config.video.0.decoderH265 = wantsH265
 		config.video.1.decoderIndex = 1
@@ -294,8 +344,8 @@ final class CompanionSession: ObservableObject {
 	private func sendMotion(_ sdk: OpaquePointer, point: CGPoint, relative: Bool) {
 		var message = ParsecMessage()
 		message.type = MESSAGE_MOUSE_MOTION
-		message.mouseMotion.x = Int32(clamping: Int(point.x.rounded()))
-		message.mouseMotion.y = Int32(clamping: Int(point.y.rounded()))
+		message.mouseMotion.x = Int32(min(max(point.x.rounded(), CGFloat(Int32.min)), CGFloat(Int32.max)))
+		message.mouseMotion.y = Int32(min(max(point.y.rounded(), CGFloat(Int32.min)), CGFloat(Int32.max)))
 		message.mouseMotion.relative = relative
 		ParsecClientSendMessage(sdk, &message)
 		lastMoveSent = CACurrentMediaTime()
@@ -320,6 +370,8 @@ final class CompanionSession: ObservableObject {
 	}
 
 	private func startEvents() {
+		lock.lock()
+		defer { lock.unlock() }
 		timer?.cancel()
 		let timer = DispatchSource.makeTimerSource(queue: events)
 		timer.schedule(deadline: .now(), repeating: .milliseconds(16), leeway: .milliseconds(4))
@@ -332,11 +384,27 @@ final class CompanionSession: ObservableObject {
 		withHandle(()) { sdk in
 			var status = ParsecClientStatus()
 			let result = ParsecClientGetStatus(sdk, &status)
+			let now = CACurrentMediaTime()
+			let elapsed = min(max(now - lastPollAt, 0), 0.25)
+			lastPollAt = now
+			if !paused {
+				if result == CONNECT_WRN_APPROVAL { approvalElapsed += elapsed }
+				else if result == PARSEC_CONNECTING { connectElapsed += elapsed }
+			}
+			if connectElapsed >= 45 || approvalElapsed >= 60 {
+				releaseInput(sdk)
+				ParsecClientDisconnect(sdk)
+				timer?.cancel()
+				let current = generation
+				publish(current) { $0.phase = .failed(Int32(NETWORK_WRN_TIMEOUT.rawValue)); $0.waitingForApproval = false }
+				return
+			}
 			let current = generation
 			if result != lastStatus {
 				lastStatus = result
 				publish(current) { session in
-					session.phase = result == PARSEC_OK ? .connected : result == PARSEC_CONNECTING ? .connecting : .failed(Int32(result.rawValue))
+					session.phase = result == PARSEC_OK ? .connected : (result == PARSEC_CONNECTING || result == CONNECT_WRN_APPROVAL) ? .connecting : .failed(Int32(result.rawValue))
+					session.waitingForApproval = result == CONNECT_WRN_APPROVAL
 				}
 			}
 			if status.decoder.0.width > 0 && status.decoder.0.height > 0 {
@@ -397,8 +465,13 @@ final class CompanionSession: ObservableObject {
 
 	private func updateHostConfig(_ sdk: OpaquePointer) {
 		guard var config = hostConfig, !config.video.isEmpty else { return }
-		config.video[0].resolutionX = Int((viewport.width * displayScale).rounded())
-		config.video[0].resolutionY = Int((viewport.height * displayScale).rounded())
+		if preferredResolution == .client {
+			config.video[0].resolutionX = Int((viewport.width * displayScale).rounded())
+			config.video[0].resolutionY = Int((viewport.height * displayScale).rounded())
+		} else if preferredResolution != .host {
+			config.video[0].resolutionX = preferredResolution.width
+			config.video[0].resolutionY = preferredResolution.height
+		}
 		if preferredBitrate > 0 { config.video[0].encoderMaxBitrate = preferredBitrate }
 		config.video[0].encoderFPS = preferredFPS > 0 ? preferredFPS : 60
 		guard let data = try? JSONEncoder().encode(config) else { return }

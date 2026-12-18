@@ -184,7 +184,12 @@ class ParsecSDKBridge: ParsecService {
 				ConnectionLog.shared.add("sdk \(line)")
 				if line.contains("signal_") && line.contains("] = -") {
 					let at = Date()
-					DispatchQueue.main.async { CParsec.setupError = (line, at) }
+					DispatchQueue.main.async {
+						// SDK logs carry no client identifier. Only attribute errors in a single session.
+						let workspace = DesktopWorkspace.shared
+						guard workspace.split == nil, workspace.windows.isEmpty else { return }
+						CParsec.setupError = (line, at)
+					}
 				}
 			}, nil)
 
