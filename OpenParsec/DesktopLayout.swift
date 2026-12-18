@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 enum DesktopArrangement: String, CaseIterable {
     case automatic = "Automatic"
