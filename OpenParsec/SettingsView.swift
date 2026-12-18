@@ -184,7 +184,7 @@ struct SettingsView: View {
 										Choice("Right Edge", MenuSwipeEdge.right)
 									])
 								}
-								CatItem(UIDevice.current.userInterfaceIdiom == .pad ? "Hide iPad Status Bar" : "Hide iPhone Status Bar") {
+								CatItem("Hide Status Bar") {
 									Toggle("", isOn: $settings.hideStatusBar)
 										.frame(width: 80)
 								}
@@ -232,6 +232,7 @@ struct SettingsView: View {
 					}
                     .foregroundColor(Color("Foreground"))
 				}
+				.frame(maxWidth: 720)
 				.background(Rectangle().fill(Color("BackgroundGray")))
 				.cornerRadius(8)
 				.padding()
