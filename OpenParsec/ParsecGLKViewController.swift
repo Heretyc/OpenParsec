@@ -26,9 +26,23 @@
 import UIKit
 import GLKit
 
+final class StreamGLKView: GLKView {
+	var onDisplayChange: (() -> Void)?
+
+	override func didMoveToWindow() {
+		super.didMoveToWindow()
+		onDisplayChange?()
+	}
+
+	override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+		super.traitCollectionDidChange(previousTraitCollection)
+		onDisplayChange?()
+	}
+}
+
 class ParsecGLKViewController: ParsecPlayground {
 
-	var glkView: GLKView!
+	var glkView: StreamGLKView!
 	let glkViewController = GLKViewController()
 	var glkRenderer: ParsecGLKRenderer!
 	let updateImage: () -> Void
@@ -41,7 +55,8 @@ class ParsecGLKViewController: ParsecPlayground {
 	}
 
 	public func viewDidLoad() {
-		glkView = GLKView(frame: .zero)
+		glkView = StreamGLKView(frame: .zero)
+		glkView.onDisplayChange = { [weak self] in self?.refreshFrameRate() }
 		glkRenderer = ParsecGLKRenderer(glkView, glkViewController, updateImage)
 		self.viewController?.view.addSubview(glkView)
 		setupGLKViewController()
@@ -53,14 +68,7 @@ class ParsecGLKViewController: ParsecPlayground {
 		glkView.context = EAGLContext(api: .openGLES3)!
 		glkViewController.view = glkView
 
-		// Use configured FPS or device max (for ProMotion displays)
-		let fps = SettingsHandler.preferredFramesPerSecond
-		if fps == 0 {
-			// Use device's maximum refresh rate (120Hz on ProMotion iPads)
-			glkViewController.preferredFramesPerSecond = Int(UIScreen.main.maximumFramesPerSecond)
-		} else {
-			glkViewController.preferredFramesPerSecond = fps
-		}
+		refreshFrameRate()
 
 		if let parent = viewController {
 			parent.addChild(glkViewController)
@@ -84,6 +92,16 @@ class ParsecGLKViewController: ParsecPlayground {
 	func updateSize(width: CGFloat, height: CGFloat) {
 		glkView.frame.size.width = width
 		glkView.frame.size.height = height
+		refreshFrameRate()
+	}
+
+	func refreshFrameRate() {
+		let maximum = max(glkView?.window?.screen.maximumFramesPerSecond ?? 60, 1)
+		let requested = SettingsHandler.preferredFramesPerSecond
+		let rate = requested == 0 ? maximum : min(max(requested, 1), maximum)
+		if glkViewController.preferredFramesPerSecond != rate {
+			glkViewController.preferredFramesPerSecond = rate
+		}
 	}
 
 }

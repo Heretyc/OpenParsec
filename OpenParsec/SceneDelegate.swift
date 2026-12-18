@@ -17,6 +17,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 		    window.overrideUserInterfaceStyle = appScheme == .dark ? .dark : .light
 		    window.tintColor = UIColor(named: "AccentColor")
 		    self.window = window
+		    ParsecBackgroundManager.shared.sessionWindow = window
 		    window.makeKeyAndVisible()
 		}
 	}

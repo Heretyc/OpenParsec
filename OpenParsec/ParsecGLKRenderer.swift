@@ -35,6 +35,9 @@ class ParsecGLKRenderer: NSObject, GLKViewDelegate, GLKViewControllerDelegate {
 	func glkView(_ view: GLKView, drawIn rect: CGRect) {
 		if glkViewController.isPaused { return }
 		let sizeInPoints = view.bounds.size
+		guard sizeInPoints.width.isFinite, sizeInPoints.height.isFinite,
+			sizeInPoints.width > 0, sizeInPoints.height > 0,
+			view.contentScaleFactor.isFinite, view.contentScaleFactor > 0 else { return }
 		if sizeInPoints != lastSize || abs(view.contentScaleFactor - lastScale) > 0.01 {
 			CParsec.setFrame(sizeInPoints.width, sizeInPoints.height, view.contentScaleFactor)
 			lastSize = sizeInPoints

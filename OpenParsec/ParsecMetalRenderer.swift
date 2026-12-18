@@ -318,13 +318,16 @@ class ParsecMetalRenderer: NSObject, MTKViewDelegate {
 	func draw(in view: MTKView) {
 		var changed = false
 		let sizeInPoints = view.bounds.size
+		guard sizeInPoints.width.isFinite, sizeInPoints.height.isFinite,
+			sizeInPoints.width > 0, sizeInPoints.height > 0,
+			view.contentScaleFactor.isFinite, view.contentScaleFactor > 0 else { return }
 		if sizeInPoints != lastSize || abs(view.contentScaleFactor - lastScale) > 0.01 {
 			CParsec.setFrame(sizeInPoints.width, sizeInPoints.height, view.contentScaleFactor)
 			lastSize = sizeInPoints
 			lastScale = view.contentScaleFactor
 			changed = true
 		}
-		let size = CGSize(width: (view.bounds.width * view.contentScaleFactor).rounded(), height: (view.bounds.height * view.contentScaleFactor).rounded())
+		let size = CGSize(width: max(1, (sizeInPoints.width * view.contentScaleFactor).rounded()), height: max(1, (sizeInPoints.height * view.contentScaleFactor).rounded()))
 		if view.drawableSize != size {
 			view.drawableSize = size
 			changed = true
