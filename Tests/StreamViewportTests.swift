@@ -17,7 +17,7 @@ struct StreamViewportTests {
         check(StreamViewport.frame(in: portrait, partiallyOpen: true, folds: []) == portrait, "posture before geometry remains full bounds")
         let landscape = CGRect(x: 0, y: 0, width: 1100, height: 800)
         let vertical = CGRect(x: 540, y: 0, width: 20, height: 800)
-        check(StreamViewport.frame(in: landscape, partiallyOpen: true, folds: [vertical]) == landscape, "book posture remains full bounds")
+        check(StreamViewport.frame(in: landscape, partiallyOpen: true, folds: [vertical]) == CGRect(x: 0, y: 0, width: 540, height: 800), "book video stays on the left side of the fold")
         let wideFold = CGRect(x: 0, y: 390, width: 1100, height: 20)
         check(StreamViewport.frame(in: landscape, partiallyOpen: true, folds: [wideFold]).height == 390, "horizontal folds do not depend on portrait aspect ratio")
         let offset = CGRect(x: 20, y: 30, width: 800, height: 1100)
@@ -51,6 +51,38 @@ struct StreamViewportTests {
         let tabletop = StreamViewport.layout(in: portrait, partiallyOpen: true, folds: [fold], occlusions: [])
         check(tabletop.videoFrame == top, "video ends above the hinge")
         check(tabletop.trackpadFrame == CGRect(x: 0, y: 560, width: 800, height: 540), "trackpad starts below the hinge")
+        check(tabletop.posture == .tabletop, "horizontal division selects tabletop keyboard behavior")
+        let book = StreamViewport.layout(in: landscape, partiallyOpen: true, folds: [vertical])
+        check(book.posture == .book, "vertical division selects book controls")
+        check(book.trackpadFrame == CGRect(x: 560, y: 0, width: 540, height: 800), "book gives the right panel to the trackpad")
+        check(StreamViewport.layout(in: landscape, partiallyOpen: false, folds: [vertical]).videoFrame == landscape,
+              "opening a book restores the full desktop")
+        let outer = CGRect(x: 0, y: 0, width: 440, height: 920)
+        check(StreamViewport.layout(in: outer, partiallyOpen: true, folds: []).videoFrame == outer,
+              "tent and closed outer displays use the whole available window")
+        let split = CGRect(x: 0, y: 0, width: 320, height: 420)
+        check(StreamViewport.layout(in: split, partiallyOpen: true, folds: [vertical]).videoFrame == split,
+              "a split window contained on one panel does not inherit a remote fold")
+        var keyboard = PostureKeyboardPolicy()
+        check(keyboard.update(posture: .tabletop, focused: false, hardwareKeyboard: false, keyboardVisible: false) == nil,
+              "inactive desktops cannot open a keyboard")
+        check(keyboard.update(posture: .tabletop, focused: true, hardwareKeyboard: false, keyboardVisible: false) == true,
+              "entering tabletop opens the keyboard after focus is available")
+        check(keyboard.update(posture: .tabletop, focused: true, hardwareKeyboard: false, keyboardVisible: false) == nil,
+              "a pending automatic keyboard is requested once")
+        keyboard.userRequestedVisibility(false)
+        check(keyboard.update(posture: .tabletop, focused: true, hardwareKeyboard: false, keyboardVisible: false) == nil,
+              "dismissal stays respected through fold geometry changes")
+        _ = keyboard.update(posture: .flat, focused: true, hardwareKeyboard: false, keyboardVisible: false)
+        check(keyboard.update(posture: .tabletop, focused: true, hardwareKeyboard: true, keyboardVisible: false) == nil,
+              "hardware keyboard users retain the lower trackpad")
+        check(keyboard.update(posture: .tabletop, focused: true, hardwareKeyboard: false, keyboardVisible: false) == true,
+              "detaching the hardware keyboard enables tabletop typing")
+        check(keyboard.update(posture: .book, focused: true, hardwareKeyboard: false, keyboardVisible: true) == false,
+              "turning to book mode dismisses the automatic keyboard")
+        keyboard.userRequestedVisibility(true)
+        check(keyboard.update(posture: .flat, focused: true, hardwareKeyboard: false, keyboardVisible: true) == nil,
+              "manual keyboard requests survive a posture change")
         let flat = StreamViewport.layout(in: portrait, partiallyOpen: false, folds: [fold], occlusions: [])
         check(flat.trackpadFrame == nil && flat.videoFrame == portrait, "opening restores the full touch surface")
         let camera = CGRect(x: 770, y: 50, width: 30, height: 42)

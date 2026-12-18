@@ -7,9 +7,16 @@ import Dispatch
 // Pure geometry shared by the live controller and regression tests. Fold frames
 // are in the containing view's coordinate space, just like reservedRegions.
 enum StreamViewport {
+    enum Posture: Equatable {
+        case flat
+        case tabletop
+        case book
+    }
+
     struct Layout: Equatable {
         var videoFrame: CGRect
         var trackpadFrame: CGRect?
+        var posture: Posture = .flat
     }
 
     static func frame(in bounds: CGRect, partiallyOpen: Bool, folds: [CGRect]) -> CGRect {
@@ -18,19 +25,31 @@ enum StreamViewport {
 
     static func layout(in bounds: CGRect, partiallyOpen: Bool, folds: [CGRect], occlusions: [CGRect] = []) -> Layout {
         guard isValid(bounds) else { return Layout(videoFrame: .zero, trackpadFrame: nil) }
-        let cuts = folds.filter { fold in
+        let horizontal = folds.filter { fold in
             partiallyOpen && isValid(fold) && fold.width > fold.height &&
             fold.minX <= bounds.minX && fold.maxX >= bounds.maxX &&
             fold.minY > bounds.minY && fold.maxY < bounds.maxY
         }
-        guard let fold = cuts.min(by: { $0.minY < $1.minY }) else {
-            return Layout(videoFrame: unobscuredFrame(in: bounds, occlusions: occlusions), trackpadFrame: nil)
+        if let fold = horizontal.min(by: { $0.minY < $1.minY }) {
+            let upper = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: fold.minY - bounds.minY)
+            let lower = CGRect(x: bounds.minX, y: fold.maxY, width: bounds.width, height: bounds.maxY - fold.maxY)
+            let trackpad = unobscuredFrame(in: lower, occlusions: occlusions)
+            return Layout(videoFrame: unobscuredFrame(in: upper, occlusions: occlusions),
+                          trackpadFrame: isValid(trackpad) ? trackpad : nil, posture: .tabletop)
         }
-        let upper = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: fold.minY - bounds.minY)
-        let lower = CGRect(x: bounds.minX, y: fold.maxY, width: bounds.width, height: bounds.maxY - fold.maxY)
-        let trackpad = unobscuredFrame(in: lower, occlusions: occlusions)
-        return Layout(videoFrame: unobscuredFrame(in: upper, occlusions: occlusions),
-                      trackpadFrame: isValid(trackpad) ? trackpad : nil)
+        let vertical = folds.filter { fold in
+            partiallyOpen && isValid(fold) && fold.height > fold.width &&
+            fold.minY <= bounds.minY && fold.maxY >= bounds.maxY &&
+            fold.minX > bounds.minX && fold.maxX < bounds.maxX
+        }
+        if let fold = vertical.min(by: { $0.minX < $1.minX }) {
+            let left = CGRect(x: bounds.minX, y: bounds.minY, width: fold.minX - bounds.minX, height: bounds.height)
+            let right = CGRect(x: fold.maxX, y: bounds.minY, width: bounds.maxX - fold.maxX, height: bounds.height)
+            let trackpad = unobscuredFrame(in: right, occlusions: occlusions)
+            return Layout(videoFrame: unobscuredFrame(in: left, occlusions: occlusions),
+                          trackpadFrame: isValid(trackpad) ? trackpad : nil, posture: .book)
+        }
+        return Layout(videoFrame: unobscuredFrame(in: bounds, occlusions: occlusions), trackpadFrame: nil)
     }
 
     private static func isValid(_ rect: CGRect) -> Bool {
@@ -69,6 +88,33 @@ enum StreamViewport {
 
     static func needsResolutionUpdate(_ desired: CGSize, current: CGSize) -> Bool {
         desired != current
+    }
+}
+
+struct PostureKeyboardPolicy {
+    private var posture: StreamViewport.Posture = .flat
+    private var manuallyDismissed = false
+    private var automaticallyPresented = false
+
+    mutating func update(posture next: StreamViewport.Posture, focused: Bool,
+                         hardwareKeyboard: Bool, keyboardVisible: Bool) -> Bool? {
+        let leavingAutomaticKeyboard = next != posture && next != .tabletop && automaticallyPresented
+        if next != posture {
+            posture = next
+            manuallyDismissed = false
+            automaticallyPresented = false
+        }
+        guard focused else { return nil }
+        if leavingAutomaticKeyboard && keyboardVisible { return false }
+        guard next == .tabletop, !hardwareKeyboard, !keyboardVisible,
+              !manuallyDismissed, !automaticallyPresented else { return nil }
+        automaticallyPresented = true
+        return true
+    }
+
+    mutating func userRequestedVisibility(_ visible: Bool) {
+        manuallyDismissed = !visible
+        automaticallyPresented = false
     }
 }
 

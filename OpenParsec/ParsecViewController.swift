@@ -117,7 +117,12 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 	private var directTouchButtonDown = false
 	private var suppressedTouches: Set<UITouch> = []
 	private var trackpadView: UIView?
+	private var trackpadKeyboardButton: UIButton?
 	private var cursorClipView: UIView?
+	private var workspaceFocused = true
+	private var keyboardBeforeFocusLoss = false
+	private var postureKeyboardPolicy = PostureKeyboardPolicy()
+	private var keyboardRequestGeneration = 0
 	var onStreamViewportChanged: ((CGRect) -> Void)?
 	var displayScale: CGFloat {
 		let scale = view.traitCollection.displayScale
@@ -125,11 +130,39 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 	}
 	private var usesTouchpadInput: Bool { SettingsHandler.cursorMode == .touchpad || tabletopTouchpadGesture }
 	private var streamIsActive: Bool {
-		isStreamVisible && view.window?.windowScene?.activationState == .foregroundActive && ParsecBackgroundManager.shared.hasActiveConnection
+		workspaceFocused && isStreamVisible && view.window?.windowScene?.activationState == .foregroundActive && ParsecBackgroundManager.shared.hasActiveConnection
 	}
 
 	override var prefersPointerLocked: Bool {
-		return true
+		return workspaceFocused
+	}
+
+	func setWorkspaceFocus(_ focused: Bool) {
+		guard focused != workspaceFocused else { return }
+		workspaceFocused = focused
+		keyboardRequestGeneration += 1
+		guard isViewLoaded else { return }
+		if focused {
+			if isStreamVisible {
+				applyKoreanKeyboardSetting()
+				if SettingsHandler.clipboardSync { ClipboardSync.shared.start() }
+				if keyboardBeforeFocusLoss { requestKeyboardPresentation(true) }
+				reconcilePostureKeyboard()
+			}
+		} else {
+			keyboardBeforeFocusLoss = keyboardVisible
+			stopHardwareKeyboard()
+			flushAllTouches()
+			resetKeyState()
+			clearToolbarModifiers(sendToHost: true)
+			if ParsecBackgroundManager.shared.hasActiveConnection { CParsec.sendReleaseMessage() }
+			ClipboardSync.shared.stop()
+			resignFirstResponder()
+			clearKeyboardPresentation()
+		}
+		parent?.setChildViewControllerForPointerLock(focused ? self : nil)
+		setNeedsUpdateOfPrefersPointerLocked()
+		updateTrackpadControls()
 	}
 
 	var onPointerNotCaptured: (() -> Void)?
@@ -335,6 +368,16 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		touchOverlay.inputDelegate = self
 		view.addSubview(touchOverlay)
 
+		let keyboardButton = UIButton(type: .system)
+		keyboardButton.setImage(UIImage(systemName: "keyboard"), for: .normal)
+		keyboardButton.setTitle(" Keyboard", for: .normal)
+		keyboardButton.backgroundColor = .tertiarySystemBackground
+		keyboardButton.layer.cornerRadius = 10
+		keyboardButton.addTarget(self, action: #selector(toggleTrackpadKeyboard), for: .touchUpInside)
+		keyboardButton.accessibilityLabel = "Show keyboard"
+		view.addSubview(keyboardButton)
+		trackpadKeyboardButton = keyboardButton
+
 		// Cursor is a screen-space overlay ON TOP of everything (not inside the scroll view), so the
 		// zoom transform never scales it - keeping it crisp and a constant on-screen size.
 		u = UIImageView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
@@ -450,6 +493,8 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		let rateChanged = observedDisplayRate != rate
 		observedDisplayRate = rate
 		if layout == lastViewportLayout && scale == lastDisplayScale {
+			reconcilePostureKeyboard()
+			updateTrackpadControls()
 			if rateChanged {
 				applyFrameRate()
 				scheduleClientResolution(for: frame.size, scale: scale)
@@ -487,6 +532,39 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		}
 		scheduleClientResolution(for: frame.size, scale: scale)
 		onStreamViewportChanged?(frame)
+		reconcilePostureKeyboard()
+		updateTrackpadControls()
+	}
+
+	private func reconcilePostureKeyboard() {
+		guard let layout = lastViewportLayout else { return }
+		if let visible = postureKeyboardPolicy.update(posture: layout.posture, focused: streamIsActive,
+			hardwareKeyboard: GCKeyboard.coalesced != nil, keyboardVisible: keyboardVisible) {
+			requestKeyboardPresentation(visible)
+		}
+	}
+
+	private func updateTrackpadControls() {
+		guard let button = trackpadKeyboardButton else { return }
+		guard let frame = lastViewportLayout?.trackpadFrame, frame.width >= 80, frame.height >= 60 else {
+			button.isHidden = true
+			return
+		}
+		let available = view.safeAreaLayoutGuide.layoutFrame.intersection(frame)
+		guard !available.isNull, available.width >= 80, available.height >= 48 else {
+			button.isHidden = true
+			return
+		}
+		button.frame = CGRect(x: available.midX - min(136, available.width - 16) / 2,
+			y: available.minY + 8, width: min(136, available.width - 16), height: 44)
+		button.isHidden = false
+		button.isEnabled = workspaceFocused
+		button.setTitle(keyboardVisible ? " Hide keyboard" : " Keyboard", for: .normal)
+		button.accessibilityLabel = keyboardVisible ? "Hide keyboard" : "Show keyboard"
+	}
+
+	@objc private func toggleTrackpadKeyboard() {
+		setKeyboardVisible(!keyboardVisible)
 	}
 
 	func streamViewportFrame(in bounds: CGRect) -> CGRect {
@@ -528,6 +606,7 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		if let layout = lastViewportLayout {
 			scheduleClientResolution(for: layout.videoFrame.size, scale: displayScale)
 		}
+		reconcilePostureKeyboard()
 	}
 
 	deinit { NotificationCenter.default.removeObserver(self) }
@@ -539,12 +618,12 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		applyKoreanKeyboardSetting()
 		if let parent = parent {
 			parent.setChildForHomeIndicatorAutoHidden(self)
-			parent.setChildViewControllerForPointerLock(self)
+			parent.setChildViewControllerForPointerLock(workspaceFocused ? self : nil)
 		}
 		NotificationCenter.default.addObserver(self, selector: #selector(pointerLockMayChange), name: UIPointerLockState.didChangeNotification, object: nil)
 		NotificationCenter.default.addObserver(self, selector: #selector(pointerLockMayChange), name: .GCMouseDidConnect, object: nil)
 		pointerLockMayChange()
-		if keyboardVisible {
+		if workspaceFocused && keyboardVisible {
 			becomeFirstResponder()
 		}
 		view.setNeedsLayout()
@@ -553,8 +632,9 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 			scheduleClientResolution(for: layout.videoFrame.size, scale: displayScale)
 			onStreamViewportChanged?(layout.videoFrame)
 		}
+		reconcilePostureKeyboard()
 		// (Pinch-to-zoom is driven manually via touchOverlay; the scroll view's pinch stays off.)
-		if SettingsHandler.clipboardSync {
+		if workspaceFocused && SettingsHandler.clipboardSync {
 			ClipboardSync.shared.start()
 		}
 	}
@@ -586,13 +666,13 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 
 	// Called on appear and when stream settings close, so the toggle applies without reconnecting.
 	func applyKoreanKeyboardSetting() {
-		if usesKeyRouter { startHardwareKeyboard() } else { stopHardwareKeyboard() }
+		if workspaceFocused && usesKeyRouter { startHardwareKeyboard() } else { stopHardwareKeyboard() }
 	}
 
 	// GameController reports physical keys independently of the iPad text layout.
 	// While it is attached, UIKit must not forward the same hardware events again.
 	private func startHardwareKeyboard() {
-		guard usesKeyRouter, keyboardObservers.isEmpty else { return }
+		guard workspaceFocused, usesKeyRouter, keyboardObservers.isEmpty else { return }
 		for name in [Notification.Name.GCKeyboardDidConnect, .GCKeyboardDidDisconnect] {
 			keyboardObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
 				MainActor.assumeIsolated {
@@ -611,8 +691,7 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		hardwareKeyboard?.handlerQueue = .main
 		hardwareKeyboard?.keyboardInput?.keyChangedHandler = { [weak self] _, _, key, pressed in
 			MainActor.assumeIsolated {
-				guard let self = self, UIApplication.shared.applicationState == .active,
-					ParsecBackgroundManager.shared.hasActiveConnection, !pressed || !self.keysPaused else { return }
+				guard let self = self, self.streamIsActive, !pressed || !self.keysPaused else { return }
 				self.lastHardwareKeyTime = ProcessInfo.processInfo.systemUptime
 				self.handleKoreanKey(code: Int(key.rawValue), pressed: pressed)
 			}
@@ -647,11 +726,12 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 	}
 
 	func toggleKoreanInput() {
-		guard ParsecBackgroundManager.shared.hasActiveConnection else { return }
+		guard streamIsActive else { return }
 		sendKoreanEvents(koreanKeyboard.toggle())
 	}
 
 	override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+		guard streamIsActive, !keysPaused else { return }
 		if usesKeyRouter {
 			guard hardwareKeyboard?.keyboardInput == nil else { return }
 			// UIKit fallback: process modifiers first if several keys arrive together.
@@ -693,6 +773,7 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 	}
 
 	override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+		guard streamIsActive else { return }
 		if usesKeyRouter {
 			guard hardwareKeyboard?.keyboardInput == nil else { return }
 			for press in presses {
@@ -732,6 +813,7 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 	}
 
 	override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+		guard workspaceFocused else { return }
 		// iOS sends this instead of pressesEnded when a press is interrupted (e.g. backgrounding
 		// mid-hold) — without cleanup the host keeps keys held (stuck paste, stuck modifier).
 		CParsec.sendReleaseMessage()
@@ -744,10 +826,10 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 
 		repeatTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
 			MainActor.assumeIsolated {
-				guard let self = self else { return }
+				guard let self = self, self.streamIsActive, !self.keysPaused else { return }
 				self.repeatTimer = Timer.scheduledTimer(withTimeInterval: 0.033, repeats: true) { [weak self] _ in
 					MainActor.assumeIsolated {
-						guard let self = self else { return }
+						guard let self = self, self.streamIsActive, !self.keysPaused else { return }
 						CParsec.sendKeyboardMessage(keyCode: UInt32(self.repeatKeyCode), pressed: false)
 						CParsec.sendKeyboardMessage(keyCode: UInt32(self.repeatKeyCode), pressed: true)
 					}
@@ -783,7 +865,7 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 	}
 
 	@objc func keyboardWillShow(notification: NSNotification) {
-		guard isStreamVisible, let screen = view.window?.screen else { return }
+		guard streamIsActive, isFirstResponder, let screen = view.window?.screen else { return }
 		if let keyboardFrame = (notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue {
 			if let local = notification.userInfo?[UIResponder.keyboardIsLocalUserInfoKey] as? Bool, !local { return }
 			keyboardFrameInScreen = keyboardFrame
@@ -799,6 +881,7 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 			let height = coversBottomEdge ? intersection.height : 0
 			keyboardHeight = height
             keyboardVisible = true
+			updateTrackpadControls()
 
             // Allow scrolling past current bottom to see hidden content
             scrollView.contentInset.bottom = height
@@ -900,10 +983,18 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 	}
 
 	@objc func keyboardWillHide(notification: NSNotification) {
+		guard workspaceFocused, isStreamVisible, keyboardVisible else { return }
+		postureKeyboardPolicy.userRequestedVisibility(false)
+		clearKeyboardPresentation()
+	}
+
+	private func clearKeyboardPresentation() {
 		let shownHeight = keyboardHeight
 		keyboardFrameInScreen = nil
 		keyboardHeight = 0.0
         keyboardVisible = false
+		updateTrackpadControls()
+		guard scrollView != nil else { return }
 		setPanHandleVisible(false)
 		if pinnedToKeyboard {
 			pinnedToKeyboard = false
@@ -1394,7 +1485,7 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 	}
 
 	private func checkPointerLock() {
-		guard !pointerHintShown, GCMouse.current != nil,
+		guard workspaceFocused, !pointerHintShown, GCMouse.current != nil,
 			  let scene = view.window?.windowScene, scene.activationState == .foregroundActive,
 			  view.window?.rootViewController?.presentedViewController == nil,
 			  scene.pointerLockState?.isLocked != true else { return }
@@ -1592,7 +1683,7 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 
 extension ParsecViewController: UIPointerInteractionDelegate {
 	func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
-		return UIPointerStyle.hidden()
+		return workspaceFocused ? UIPointerStyle.hidden() : nil
 	}
 
 	func pointerInteraction(_ inter: UIPointerInteraction, regionFor request: UIPointerRegionRequest, defaultRegion: UIPointerRegion) -> UIPointerRegion? {
@@ -1680,7 +1771,7 @@ extension ParsecViewController: UIKeyInput, UITextInputTraits {
 	}
 
 	override var canBecomeFirstResponder: Bool {
-		return true
+		return workspaceFocused && isStreamVisible
 	}
 
 	@discardableResult
@@ -1693,6 +1784,7 @@ extension ParsecViewController: UIKeyInput, UITextInputTraits {
 	}
 
 	func insertText(_ text: String) {
+		guard streamIsActive, !keysPaused else { return }
 		// Ignore text synthesized from an already-forwarded physical key. Software
 		// keyboard input still works when the hardware keyboard is idle.
 		if hardwareKeyboard != nil && ProcessInfo.processInfo.systemUptime - lastHardwareKeyTime < 0.15 { return }
@@ -1700,6 +1792,7 @@ extension ParsecViewController: UIKeyInput, UITextInputTraits {
 	}
 
 	func deleteBackward() {
+		guard streamIsActive, !keysPaused else { return }
 		if hardwareKeyboard != nil && ProcessInfo.processInfo.systemUptime - lastHardwareKeyTime < 0.15 { return }
 		CParsec.sendVirtualKeyboardInput(text: "BACKSPACE")
 	}
@@ -1851,6 +1944,7 @@ extension ParsecViewController: UIKeyInput, UITextInputTraits {
 	}
 
 	@objc func toolbarButtonClicked(_ sender: KeyboardButton) {
+		guard streamIsActive, !keysPaused else { return }
 		let isToggleable = sender.isToggleable
 		var isOn = sender.isOn
 
@@ -1879,8 +1973,7 @@ extension ParsecViewController: UIKeyInput, UITextInputTraits {
 	}
 
 	@objc func doneTapped() {
-		// Resign first responder to dismiss the keyboard
-		resignFirstResponder()
+		setKeyboardVisible(false)
 	}
 
 	// CRITICAL: This is the robust way to show the keyboard.
@@ -1889,18 +1982,27 @@ extension ParsecViewController: UIKeyInput, UITextInputTraits {
     // 3. call becomeFirstResponder().
     // 4. Do NOT simplify this to a synchronous call, or it will fail in some race conditions.
 	func setKeyboardVisible(_ visible: Bool) {
+		guard workspaceFocused else { return }
+		postureKeyboardPolicy.userRequestedVisibility(visible)
+		requestKeyboardPresentation(visible)
+	}
+
+	private func requestKeyboardPresentation(_ visible: Bool) {
+		keyboardRequestGeneration += 1
+		let generation = keyboardRequestGeneration
 		keyboardVisible = visible
+		updateTrackpadControls()
+		onKeyboardVisibilityChanged?(visible)
 		if visible {
-            DispatchQueue.main.async {
-                self.reloadInputViews()
-                let success = self.becomeFirstResponder()
-                if !success {
-                   // Fallback: try again? or just log (can't log).
-                   // Maybe ensure user interaction is on on window?
-                }
-            }
+			DispatchQueue.main.async { [weak self] in
+				guard let self = self, self.keyboardRequestGeneration == generation,
+					self.streamIsActive, self.keyboardVisible else { return }
+				self.reloadInputViews()
+				if !self.becomeFirstResponder() { self.clearKeyboardPresentation() }
+			}
 		} else {
 			resignFirstResponder()
+			clearKeyboardPresentation()
 		}
 	}
 
