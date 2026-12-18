@@ -61,7 +61,9 @@ Microphone passthrough isn't supported by the last public release of the Parsec 
 For sudden lag or a bitrate that hardly goes over 10 Mbps, run Steam Link's network test. Constant spikes in the graph mean a problem with Apple that the app can do little about, see [here](https://github.com/moonlight-stream/moonlight-ios/issues/627) for more discussion.
 
 ## Building
-Clone with `--recursive` for the Parsec SDK submodule, open `OpenParsec.xcodeproj`, set a team and bundle identifier under Signing & Capabilities, and build. CI builds with Xcode 26.2.
+Clone with `--recursive` for the Parsec SDK submodule. Open `OpenParsec.xcodeproj` in Xcode 27.2, select a team and bundle identifier under Signing & Capabilities, and build. The deployment target is iOS 15.
+
+Run `bash Tests/run-stream-viewport-tests.sh` with Swift on macOS or Linux. On macOS with Xcode 27.2 selected, `bash Scripts/build-duo.sh 321` runs the tests and produces an unsigned `OpenParsec-Duo.ipa` for local signing. The optional argument sets the build number.
 
 ## Contributing
 See [CONTRIBUTING](CONTRIBUTING.md).
