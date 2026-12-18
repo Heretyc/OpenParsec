@@ -287,7 +287,7 @@ private final class CompanionViewController: UIViewController {
 private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 	weak var session: CompanionSession?
 	var onFocus: (() -> Void)?
-	private var focused = false
+	private var hasDesktopFocus = false
 	private var keyboardShown = false
 	private var heldKeys = Set<UInt32>()
 	private var heldModifiers = Set<UInt32>()
@@ -302,7 +302,7 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 	var keyboardType: UIKeyboardType = .default
 	var returnKeyType: UIReturnKeyType = .default
 	var enablesReturnKeyAutomatically = false
-	override var canBecomeFirstResponder: Bool { focused }
+	override var canBecomeFirstResponder: Bool { hasDesktopFocus }
 	override var inputView: UIView? { keyboardShown ? nil : hiddenKeyboard }
 	override var inputAccessoryView: UIView? { keyboardShown ? keyToolbar : nil }
 
@@ -338,10 +338,10 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 	required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
 	func setFocused(_ value: Bool, keyboardShown: Bool) {
-		let changed = focused != value
+		let changed = hasDesktopFocus != value
 		let keyboardChanged = self.keyboardShown != keyboardShown
-		let wasFocused = focused
-		focused = value
+		let wasFocused = hasDesktopFocus
+		hasDesktopFocus = value
 		if !value && wasFocused { suspend() }
 		self.keyboardShown = keyboardShown
 		if value, window != nil, !isFirstResponder { becomeFirstResponder() }
@@ -350,7 +350,7 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 	}
 
 	func suspend() {
-		focused = false
+		hasDesktopFocus = false
 		for gesture in gestureRecognizers ?? [] {
 			gesture.isEnabled = false
 			gesture.isEnabled = true
@@ -364,18 +364,18 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 	}
 
 	func insertText(_ text: String) {
-		guard focused else { return }
+		guard hasDesktopFocus else { return }
 		session?.text(text)
 	}
 
 	func deleteBackward() {
-		guard focused else { return }
+		guard hasDesktopFocus else { return }
 		session?.key(code: 42, pressed: true)
 		session?.key(code: 42, pressed: false)
 	}
 
 	override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-		guard focused else { super.pressesBegan(presses, with: event); return }
+		guard hasDesktopFocus else { super.pressesBegan(presses, with: event); return }
 		for press in presses {
 			guard let key = press.key else { continue }
 			let code = UInt32(key.keyCode.rawValue)
@@ -396,7 +396,7 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 	}
 
 	override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-		guard focused else {
+		guard hasDesktopFocus else {
 			if !(gestureRecognizer is UIHoverGestureRecognizer) { onFocus?() }
 			return false
 		}
@@ -409,7 +409,7 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 	}
 
 	private func click(_ button: UInt32, at point: CGPoint) {
-		guard focused else { return }
+		guard hasDesktopFocus else { return }
 		session?.move(to: point)
 		session?.click(button: button, pressed: true)
 		session?.click(button: button, pressed: false)
@@ -419,7 +419,7 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 	@objc private func rightTap(_ gesture: UITapGestureRecognizer) { click(3, at: point(gesture)) }
 
 	@objc private func drag(_ gesture: UIPanGestureRecognizer) {
-		guard focused else { endDrag(); return }
+		guard hasDesktopFocus else { endDrag(); return }
 		switch gesture.state {
 		case .began:
 			session?.move(to: point(gesture))
@@ -432,7 +432,7 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 	}
 
 	@objc private func hold(_ gesture: UILongPressGestureRecognizer) {
-		guard focused else { endDrag(); return }
+		guard hasDesktopFocus else { endDrag(); return }
 		switch gesture.state {
 		case .began:
 			session?.move(to: point(gesture))
@@ -450,7 +450,7 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 	}
 
 	@objc private func scroll(_ gesture: UIPanGestureRecognizer) {
-		guard focused else { return }
+		guard hasDesktopFocus else { return }
 		if gesture.state == .began { endDrag(); lastScroll = .zero }
 		let translation = gesture.translation(in: self)
 		let dx = (translation.x - lastScroll.x) / 12
@@ -464,7 +464,7 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 	}
 
 	@objc private func hover(_ gesture: UIHoverGestureRecognizer) {
-		if focused && (gesture.state == .began || gesture.state == .changed) { session?.move(to: point(gesture)) }
+		if hasDesktopFocus && (gesture.state == .began || gesture.state == .changed) { session?.move(to: point(gesture)) }
 	}
 
 	private lazy var keyToolbar: UIView = {
@@ -502,7 +502,7 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 	}()
 
 	@objc private func toolbarKey(_ button: UIButton) {
-		guard focused else { return }
+		guard hasDesktopFocus else { return }
 		let code = UInt32(button.tag)
 		if [224, 226, 227].contains(code) {
 			let pressed = !heldModifiers.contains(code)
