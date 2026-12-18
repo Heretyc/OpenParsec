@@ -11,7 +11,6 @@ struct CompanionPane: View {
 	@StateObject private var session: CompanionSession
 	@State private var keyboardShown = false
 	@State private var retry = 0
-	@Environment(\.scenePhase) private var scenePhase
 
 	init(host: IdentifiableHostInfo, focused: Bool, onFocus: @escaping () -> Void, onClose: @escaping () -> Void) {
 		self.host = host
@@ -51,7 +50,7 @@ struct CompanionPane: View {
 
 			ZStack {
 				CompanionSurface(session: session, focused: focused,
-					keyboardShown: keyboardShown, active: scenePhase == .active,
+					keyboardShown: keyboardShown, connected: session.phase == .connected,
 					retry: retry, onFocus: onFocus)
 				if let message = connectionMessage {
 					VStack(spacing: 12) {
@@ -105,7 +104,7 @@ private struct CompanionSurface: UIViewControllerRepresentable {
 	let session: CompanionSession
 	let focused: Bool
 	let keyboardShown: Bool
-	let active: Bool
+	let connected: Bool
 	let retry: Int
 	let onFocus: () -> Void
 
@@ -115,7 +114,7 @@ private struct CompanionSurface: UIViewControllerRepresentable {
 
 	func updateUIViewController(_ controller: CompanionViewController, context: Context) {
 		controller.apply(focused: focused, keyboardShown: keyboardShown,
-			active: active, retry: retry, onFocus: onFocus)
+			connected: connected, retry: retry, onFocus: onFocus)
 	}
 
 	static func dismantleUIViewController(_ controller: CompanionViewController, coordinator: ()) {
@@ -142,7 +141,8 @@ private final class CompanionViewController: UIViewController {
 	private let input = CompanionInputView()
 	private var renderer: ParsecMetalRenderer?
 	private var visible = false
-	private var active = false
+	private var connected = false
+	private var sceneInactive = false
 	private var started = false
 	private var closed = false
 	private var retry = 0
@@ -150,6 +150,7 @@ private final class CompanionViewController: UIViewController {
 	private var requestedKeyboard = false
 	private var lastRunning: Bool?
 	private var lastFrameRate = 0
+	private var rendering = false
 
 	init(session: CompanionSession) {
 		self.session = session
@@ -182,6 +183,15 @@ private final class CompanionViewController: UIViewController {
 		view.addSubview(cursor)
 		input.session = session
 		view.addSubview(input)
+		for name in [UIScene.didActivateNotification, UIScene.willDeactivateNotification] {
+			NotificationCenter.default.addObserver(self, selector: #selector(sceneActivity(_:)), name: name, object: nil)
+		}
+	}
+
+	@objc private func sceneActivity(_ notification: Notification) {
+		guard let scene = notification.object as? UIWindowScene, scene === view.window?.windowScene else { return }
+		sceneInactive = notification.name == UIScene.willDeactivateNotification
+		updateActivity()
 	}
 
 	override func viewDidAppear(_ animated: Bool) {
@@ -206,10 +216,10 @@ private final class CompanionViewController: UIViewController {
 		updateCursor()
 	}
 
-	func apply(focused: Bool, keyboardShown: Bool, active: Bool, retry: Int, onFocus: @escaping () -> Void) {
+	func apply(focused: Bool, keyboardShown: Bool, connected: Bool, retry: Int, onFocus: @escaping () -> Void) {
 		loadViewIfNeeded()
 		guard !closed else { return }
-		self.active = active
+		self.connected = connected
 		requestedFocus = focused
 		requestedKeyboard = keyboardShown
 		input.onFocus = onFocus
@@ -226,8 +236,8 @@ private final class CompanionViewController: UIViewController {
 
 	private func updateActivity() {
 		guard isViewLoaded, !closed else { return }
-		let running = visible && active && surface.window?.windowScene?.activationState == .foregroundActive
-		input.setFocused(requestedFocus && running, keyboardShown: requestedKeyboard)
+		let running = visible && !sceneInactive && surface.window?.windowScene?.activationState == .foregroundActive
+		input.setFocused(requestedFocus && running && connected, keyboardShown: requestedKeyboard)
 		if running && !started {
 			started = true
 			session.start()
@@ -238,16 +248,19 @@ private final class CompanionViewController: UIViewController {
 		let preferred = SettingsHandler.preferredFramesPerSecond
 		let fps = preferred == 0 ? maximum : min(max(1, preferred), maximum)
 		surface.preferredFramesPerSecond = fps
-		if activityChanged || (running && fps != lastFrameRate) {
-			if lastRunning == true && running { stopRenderer() }
-			renderer?.setRunning(running, layer: surface.layer as? CAMetalLayer, fps: fps)
+		let shouldDraw = running && connected
+		if shouldDraw != rendering || (shouldDraw && fps != lastFrameRate) {
+			if rendering { stopRenderer() }
+			renderer?.setRunning(shouldDraw, layer: surface.layer as? CAMetalLayer, fps: fps)
+			rendering = shouldDraw
 		}
-		surface.isPaused = !running
+		surface.isPaused = !shouldDraw
 		lastRunning = running
 		lastFrameRate = fps
 	}
 
 	private func stopRenderer() {
+		rendering = false
 		surface.isPaused = true
 		renderer?.setRunning(false, layer: nil, fps: 60)
 	}

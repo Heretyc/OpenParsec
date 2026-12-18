@@ -199,7 +199,6 @@ class ParsecMetalRenderer: NSObject, MTKViewDelegate {
 	}
 
 	fileprivate func upload(_ f: ParsecFrame, _ image: UnsafeRawPointer) {
-		source.receivedFrame(f, image)
 		let w = Int(f.width), h = Int(f.height), stride = Int(f.fullWidth), rows = Int(f.fullHeight)
 		guard f.isWholeNV12 else { return }
 		let slot = (current + 1) % planes.count
@@ -217,6 +216,7 @@ class ParsecMetalRenderer: NSObject, MTKViewDelegate {
 		current = slot
 		newFrame = true
 		frameSize = CGSize(width: w, height: h)
+		source.receivedFrame(f, image)
 	}
 
 	private func makePlanes(_ w: Int, _ h: Int) -> (y: MTLTexture, c: MTLTexture)? {

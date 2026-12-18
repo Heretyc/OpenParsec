@@ -879,7 +879,7 @@ struct ParsecView: View {
 			}
 		}
 
-		parsecViewController.setKeyboardVisible(showKeyboard)
+		showKeyboard = parsecViewController.keyboardVisible
 	}
 
 	func openSettings() {
