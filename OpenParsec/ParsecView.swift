@@ -55,7 +55,6 @@ struct ParsecStatusBar: View {
 			.foregroundColor(Color("Foreground"))
 			.frame(maxHeight: .infinity, alignment: .top)
 			.zIndex(1)
-			.edgesIgnoringSafeArea(.all)
 
 		}
 		EmptyView()
@@ -255,7 +254,10 @@ struct ParsecStatusBar: View {
 				ParsecView.getHostUserData()
 				// SDK forgets stream dims on reconnect, re-send them so the frame fills not corners
 				if let vc = parsecViewController {
-					CParsec.setFrame(vc.view.bounds.width, vc.view.bounds.height, UIScreen.main.scale)
+					let viewport = vc.streamViewportFrame(in: vc.view.bounds)
+					if StreamViewport.pixelSize(viewport.size, scale: vc.displayScale) != nil {
+						CParsec.setFrame(viewport.width, viewport.height, vc.displayScale)
+					}
 				}
 			}
 			if CParsec.runningRenderer != .metal || CACurrentMediaTime() - liveSince! > 6 {
@@ -312,6 +314,9 @@ struct ParsecView: View {
 	@State var showKeyboard: Bool = false
 	@State var zoomEnabled: Bool = false
 	@Environment(\.verticalSizeClass) var verticalSizeClass
+	@State private var overlayViewport: CGRect = .zero
+	@State private var overlayBounds: CGRect = .zero
+	@State private var overlaySafeArea: UIEdgeInsets = .zero
 
 	@State var muted: Bool = false
 	@State var preferH265: Bool = true
@@ -362,10 +367,12 @@ struct ParsecView: View {
 		ZStack {
 
 			UIViewControllerWrapper(self.parsecViewController)
+				.edgesIgnoringSafeArea(.all)
 				.zIndex(1)
 				.prefersPersistentSystemOverlaysHidden()
 
 			ParsecStatusBar(showMenu: $showMenu, showDCAlert: $showDCAlert, DCAlertText: $DCAlertText, parsecViewController: parsecViewController, isReconnecting: $isReconnecting, connectionLost: $connectionLost, waitingForNetwork: $waitingForNetwork, waitingForStream: $waitingForStream, onSilentDisconnect: { disconnect() })
+				.padding(streamOverlayInsets)
 
 			if isReconnecting || connectionLost || waitingForNetwork {
 				VStack(spacing: 12) {
@@ -407,6 +414,7 @@ struct ParsecView: View {
 					}
 				}
 				.frame(maxWidth: .infinity, maxHeight: .infinity)
+				.padding(streamOverlayInsets)
 				.background(Color.black.opacity(0.6))
 				.transition(.asymmetric(insertion: .identity, removal: .opacity))
 				.zIndex(10)
@@ -419,6 +427,9 @@ struct ParsecView: View {
 					.padding(.vertical, 10)
 					.background(Color("BackgroundPrompt").opacity(0.85))
 					.cornerRadius(8)
+					.frame(maxWidth: .infinity, maxHeight: .infinity)
+					.padding(streamOverlayInsets)
+					.allowsHitTesting(false)
 					.zIndex(3)
 			}
 
@@ -432,6 +443,7 @@ struct ParsecView: View {
 					.cornerRadius(8)
 					.padding(.top, showKeyboard ? 100 : 0)
 					.frame(maxHeight: .infinity, alignment: showKeyboard ? .top : .center)
+					.padding(streamOverlayInsets)
 					.allowsHitTesting(false)
 					.zIndex(3)
 			}
@@ -457,7 +469,6 @@ struct ParsecView: View {
 									.opacity(showMenu ? 1 : 0.25)
 							}
 							.padding()
-							.edgesIgnoringSafeArea(.all)
 							Spacer()
 						}
 					}
@@ -474,7 +485,6 @@ struct ParsecView: View {
 									.cornerRadius(8)
 							}
 							.padding(.leading)
-							.edgesIgnoringSafeArea(.all)
 							Spacer()
 						}
 					}
@@ -490,11 +500,10 @@ struct ParsecView: View {
 							}
 							.accessibilityLabel("Toggle Korean input on Windows")
 							.padding(.leading)
-							.edgesIgnoringSafeArea(.all)
 							Spacer()
 						}
 					}
-					if showMenu && verticalSizeClass != .compact {
+					if showMenu && !usesHorizontalMenu {
 						HStack {
 							menuPanel
 							Spacer()
@@ -503,15 +512,17 @@ struct ParsecView: View {
 					}
 					Spacer()
 				}
-				.fixedSize(horizontal: showMenu && verticalSizeClass == .compact, vertical: false)
-				if showMenu && verticalSizeClass == .compact {
+				.fixedSize(horizontal: showMenu && usesHorizontalMenu, vertical: false)
+				if showMenu && usesHorizontalMenu {
 					menuPanel
 						.padding(.top)
 					Spacer()
 				}
 			}
+			.padding(streamOverlayInsets)
 			.zIndex(2)
 		}
+		.ignoresSafeArea(.keyboard)
 		.statusBarHidden(SettingsHandler.hideStatusBar)
 		.alert(isPresented: $showDCAlert) {
 			Alert(title: Text(DCAlertText),
@@ -552,9 +563,22 @@ struct ParsecView: View {
 			}
 			disconnect(isBackgroundDisconnect: true)
 		}
-		.edgesIgnoringSafeArea(.all)
 		.overlay(SettingsView(visible: $showSettings))
 
+	}
+
+	private var usesHorizontalMenu: Bool {
+		verticalSizeClass == .compact || (!overlayViewport.isEmpty && overlayViewport.height < 400 && overlayViewport.width > overlayViewport.height)
+	}
+
+	private var streamOverlayInsets: EdgeInsets {
+		guard !overlayViewport.isEmpty, !overlayBounds.isEmpty else { return EdgeInsets() }
+		return EdgeInsets(
+			top: max(0, overlayViewport.minY - overlaySafeArea.top),
+			leading: max(0, overlayViewport.minX - overlaySafeArea.left),
+			bottom: max(0, overlayBounds.maxY - overlayViewport.maxY - overlaySafeArea.bottom),
+			trailing: max(0, overlayBounds.maxX - overlayViewport.maxX - overlaySafeArea.right)
+		)
 	}
 
 	var menuPanel: some View {
@@ -682,7 +706,7 @@ struct ParsecView: View {
 		}
 		.background(Rectangle().fill(Color("BackgroundPrompt")))
 		.foregroundColor(Color("Foreground"))
-		.frame(maxWidth: menuWidth)
+		.frame(maxWidth: min(menuWidth, max(1, (overlayViewport.isEmpty ? parsecViewController.view.bounds.width : overlayViewport.width) - 32)))
 		.cornerRadius(8)
 		.padding(.horizontal)
 		// .edgesIgnoringSafeArea(.all)
@@ -765,9 +789,27 @@ struct ParsecView: View {
 
 		DataManager.model.constantFps = SettingsHandler.constantFps
 
-		let screenSize: CGSize = self.parsecViewController.view.frame.size
-		let scaleFactor = UIScreen.main.nativeScale
-		ParsecResolution.updateClientResolution(width: Int(screenSize.width * scaleFactor), height: Int(screenSize.height * scaleFactor))
+		let viewport = parsecViewController.streamViewportFrame(in: parsecViewController.view.bounds)
+		if let pixels = StreamViewport.pixelSize(viewport.size, scale: parsecViewController.displayScale) {
+			ParsecResolution.updateClientResolution(width: Int(pixels.width), height: Int(pixels.height))
+		}
+		let viewportBinding = $overlayViewport
+		let boundsBinding = $overlayBounds
+		let safeAreaBinding = $overlaySafeArea
+		let streamController = parsecViewController
+		parsecViewController.onStreamViewportChanged = { [weak streamController] frame in
+			guard let streamController = streamController else { return }
+			let bounds = streamController.view.bounds
+			let safeArea = streamController.view.safeAreaInsets
+			DispatchQueue.main.async {
+				viewportBinding.wrappedValue = frame
+				boundsBinding.wrappedValue = bounds
+				safeAreaBinding.wrappedValue = safeArea
+			}
+		}
+		overlayViewport = viewport
+		overlayBounds = parsecViewController.view.bounds
+		overlaySafeArea = parsecViewController.view.safeAreaInsets
 
 		ParsecView.getHostUserData()
 

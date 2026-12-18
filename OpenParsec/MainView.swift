@@ -780,6 +780,7 @@ struct MainView: View {
 	}
 
 	func cancelConnection() {
+		pendingConnection = nil
 		appNote("[connect] cancelled")
 		withAnimation {
 			isConnecting = false
