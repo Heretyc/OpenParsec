@@ -1,0 +1,490 @@
+import SwiftUI
+import UIKit
+import MetalKit
+
+struct CompanionPane: View {
+	let host: IdentifiableHostInfo
+	let focused: Bool
+	let onFocus: () -> Void
+	let onClose: () -> Void
+	@StateObject private var session: CompanionSession
+	@State private var keyboardShown = false
+	@State private var retry = 0
+	@Environment(\.scenePhase) private var scenePhase
+
+	init(host: IdentifiableHostInfo, focused: Bool, onFocus: @escaping () -> Void, onClose: @escaping () -> Void) {
+		self.host = host
+		self.focused = focused
+		self.onFocus = onFocus
+		self.onClose = onClose
+		_session = StateObject(wrappedValue: CompanionSession(hostID: host.id))
+	}
+
+	var body: some View {
+		VStack(spacing: 0) {
+			HStack(spacing: 10) {
+				Button(action: onFocus) {
+					HStack(spacing: 7) {
+						Image(systemName: "desktopcomputer")
+						Text(host.hostname).fontWeight(.semibold).lineLimit(1)
+					}
+					.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+				}
+				.accessibilityLabel("Focus " + host.hostname)
+				Button {
+					onFocus()
+					keyboardShown.toggle()
+				} label: {
+					Image(systemName: keyboardShown ? "keyboard.chevron.compact.down" : "keyboard")
+						.frame(width: 44, height: 44)
+				}
+				.accessibilityLabel(keyboardShown ? "Hide keyboard" : "Show keyboard")
+				Button(action: onClose) {
+					Image(systemName: "xmark").frame(width: 44, height: 44)
+				}
+				.accessibilityLabel("Close " + host.hostname)
+			}
+			.padding(.horizontal, 10)
+			.foregroundColor(.white)
+			.background(focused ? Color.accentColor.opacity(0.6) : Color(white: 0.15))
+
+			ZStack {
+				CompanionSurface(session: session, focused: focused,
+					keyboardShown: keyboardShown, active: scenePhase == .active,
+					retry: retry, onFocus: onFocus)
+				if let message = connectionMessage {
+					VStack(spacing: 12) {
+						if case .connecting = session.phase { ProgressView().tint(.white) }
+						Text(message).multilineTextAlignment(.center)
+						if case .failed = session.phase {
+							Button("Try Again") { retry += 1 }
+								.buttonStyle(.borderedProminent)
+								.frame(minHeight: 44)
+						}
+					}
+					.foregroundColor(.white)
+					.padding(20)
+					.background(Color.black.opacity(0.8))
+					.cornerRadius(12)
+					.padding()
+				}
+			}
+			.background(Color.black)
+			.clipped()
+		}
+		.overlay(Rectangle().stroke(focused ? Color.accentColor : Color.white.opacity(0.2), lineWidth: focused ? 2 : 1).allowsHitTesting(false))
+		.onChange(of: focused) { value in
+			if !value { keyboardShown = false }
+		}
+		.accessibilityElement(children: .contain)
+	}
+
+	private var connectionMessage: String? {
+		switch session.phase {
+		case .idle: return "Preparing " + host.hostname
+		case .connecting: return "Connecting to " + host.hostname
+		case .connected: return nil
+		case .failed(let code): return "Connection failed (\(code))"
+		}
+	}
+}
+
+private struct CompanionSurface: UIViewControllerRepresentable {
+	let session: CompanionSession
+	let focused: Bool
+	let keyboardShown: Bool
+	let active: Bool
+	let retry: Int
+	let onFocus: () -> Void
+
+	func makeUIViewController(context: Context) -> CompanionViewController {
+		CompanionViewController(session: session)
+	}
+
+	func updateUIViewController(_ controller: CompanionViewController, context: Context) {
+		controller.apply(focused: focused, keyboardShown: keyboardShown,
+			active: active, retry: retry, onFocus: onFocus)
+	}
+
+	static func dismantleUIViewController(_ controller: CompanionViewController, coordinator: ()) {
+		controller.close()
+	}
+}
+
+private final class CompanionMetalView: MTKView {
+	var onDisplayChange: (() -> Void)?
+	override func didMoveToWindow() {
+		super.didMoveToWindow()
+		onDisplayChange?()
+	}
+	override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+		super.traitCollectionDidChange(previousTraitCollection)
+		onDisplayChange?()
+	}
+}
+
+private final class CompanionViewController: UIViewController {
+	private let session: CompanionSession
+	private let surface = CompanionMetalView(frame: .zero, device: nil)
+	private let cursor = UIImageView()
+	private let input = CompanionInputView()
+	private var renderer: ParsecMetalRenderer?
+	private var visible = false
+	private var active = false
+	private var started = false
+	private var closed = false
+	private var retry = 0
+	private var requestedFocus = false
+	private var requestedKeyboard = false
+	private var lastRunning: Bool?
+	private var lastFrameRate = 0
+
+	init(session: CompanionSession) {
+		self.session = session
+		super.init(nibName: nil, bundle: nil)
+	}
+
+	required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+	override func viewDidLoad() {
+		super.viewDidLoad()
+		view.backgroundColor = .black
+		view.clipsToBounds = true
+		surface.colorPixelFormat = .bgra8Unorm
+		surface.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+		surface.autoResizeDrawable = false
+		surface.isPaused = true
+		if let device = MTLCreateSystemDefaultDevice() {
+			renderer = session.makeRenderer(device: device) { [weak self] in
+				DispatchQueue.main.async { [weak self] in self?.updateCursor() }
+			}
+		}
+		surface.device = renderer?.device
+		surface.delegate = renderer
+		surface.onDisplayChange = { [weak self] in
+			self?.view.setNeedsLayout()
+			self?.updateActivity()
+		}
+		view.addSubview(surface)
+		cursor.isUserInteractionEnabled = false
+		view.addSubview(cursor)
+		input.session = session
+		view.addSubview(input)
+	}
+
+	override func viewDidAppear(_ animated: Bool) {
+		super.viewDidAppear(animated)
+		visible = true
+		updateActivity()
+	}
+
+	override func viewWillDisappear(_ animated: Bool) {
+		super.viewWillDisappear(animated)
+		visible = false
+		updateActivity()
+	}
+
+	override func viewDidLayoutSubviews() {
+		super.viewDidLayoutSubviews()
+		surface.frame = view.bounds
+		input.frame = view.bounds
+		let scale = max(1, view.traitCollection.displayScale)
+		surface.contentScaleFactor = scale
+		session.resize(points: surface.bounds.size, scale: scale)
+		updateCursor()
+	}
+
+	func apply(focused: Bool, keyboardShown: Bool, active: Bool, retry: Int, onFocus: @escaping () -> Void) {
+		loadViewIfNeeded()
+		guard !closed else { return }
+		self.active = active
+		requestedFocus = focused
+		requestedKeyboard = keyboardShown
+		input.onFocus = onFocus
+		if self.retry != retry {
+			self.retry = retry
+			stopRenderer()
+			session.stop()
+			renderer?.reset()
+			started = false
+			lastRunning = nil
+		}
+		updateActivity()
+	}
+
+	private func updateActivity() {
+		guard isViewLoaded, !closed else { return }
+		let running = visible && active && surface.window?.windowScene?.activationState == .foregroundActive
+		input.setFocused(requestedFocus && running, keyboardShown: requestedKeyboard)
+		if running && !started {
+			started = true
+			session.start()
+		}
+		let activityChanged = lastRunning != running
+		if activityChanged { session.setPaused(!running) }
+		let maximum = surface.window?.screen.maximumFramesPerSecond ?? 60
+		let preferred = SettingsHandler.preferredFramesPerSecond
+		let fps = preferred == 0 ? maximum : min(max(1, preferred), maximum)
+		surface.preferredFramesPerSecond = fps
+		surface.isPaused = !running
+		if activityChanged || (running && fps != lastFrameRate) {
+			if lastRunning == true && running { stopRenderer() }
+			renderer?.setRunning(running, layer: surface.layer as? CAMetalLayer, fps: fps)
+		}
+		lastRunning = running
+		lastFrameRate = fps
+	}
+
+	private func stopRenderer() {
+		surface.isPaused = true
+		renderer?.setRunning(false, layer: nil, fps: 60)
+	}
+
+	func close() {
+		guard !closed else { return }
+		closed = true
+		input.setFocused(false, keyboardShown: false)
+		stopRenderer()
+		surface.delegate = nil
+		session.stop()
+	}
+
+	private func updateCursor() {
+		let state = session.cursor
+		cursor.isHidden = state.hidden || state.image == nil
+		guard let image = state.image else { return }
+		cursor.image = UIImage(cgImage: image)
+		cursor.frame = CGRect(x: state.position.x - state.hotspot.x,
+			y: state.position.y - state.hotspot.y, width: CGFloat(image.width), height: CGFloat(image.height))
+	}
+}
+
+private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
+	weak var session: CompanionSession?
+	var onFocus: (() -> Void)?
+	private var focused = false
+	private var keyboardShown = false
+	private var heldKeys = Set<UInt32>()
+	private var heldModifiers = Set<UInt32>()
+	private var dragging = false
+	private var lastScroll = CGPoint.zero
+	private let hiddenKeyboard = UIView(frame: .zero)
+	var hasText: Bool { true }
+	var autocorrectionType: UITextAutocorrectionType = .no
+	var autocapitalizationType: UITextAutocapitalizationType = .none
+	var spellCheckingType: UITextSpellCheckingType = .no
+	var keyboardAppearance: UIKeyboardAppearance = .dark
+	var keyboardType: UIKeyboardType = .default
+	var returnKeyType: UIReturnKeyType = .default
+	var enablesReturnKeyAutomatically = false
+	override var canBecomeFirstResponder: Bool { focused }
+	override var inputView: UIView? { keyboardShown ? nil : hiddenKeyboard }
+	override var inputAccessoryView: UIView? { keyboardShown ? keyToolbar : nil }
+
+	override init(frame: CGRect) {
+		super.init(frame: frame)
+		isMultipleTouchEnabled = true
+		backgroundColor = .clear
+		accessibilityLabel = "Remote desktop. Tap to click, drag with one finger, tap with two fingers to right click, or swipe with two fingers to scroll."
+		let tap = UITapGestureRecognizer(target: self, action: #selector(tap(_:)))
+		let rightTap = UITapGestureRecognizer(target: self, action: #selector(rightTap(_:)))
+		rightTap.numberOfTouchesRequired = 2
+		tap.require(toFail: rightTap)
+		let drag = UIPanGestureRecognizer(target: self, action: #selector(drag(_:)))
+		drag.maximumNumberOfTouches = 1
+		let hold = UILongPressGestureRecognizer(target: self, action: #selector(hold(_:)))
+		hold.minimumPressDuration = 0.35
+		let scroll = UIPanGestureRecognizer(target: self, action: #selector(scroll(_:)))
+		scroll.minimumNumberOfTouches = 2
+		scroll.maximumNumberOfTouches = 2
+		let hover = UIHoverGestureRecognizer(target: self, action: #selector(hover(_:)))
+		for gesture in [tap, rightTap, drag, hold, scroll, hover] {
+			gesture.delegate = self
+			addGestureRecognizer(gesture)
+		}
+		if #available(iOS 13.4, *) {
+			let secondary = UITapGestureRecognizer(target: self, action: #selector(rightTap(_:)))
+			secondary.buttonMaskRequired = .secondary
+			secondary.delegate = self
+			addGestureRecognizer(secondary)
+		}
+	}
+
+	required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+	func setFocused(_ value: Bool, keyboardShown: Bool) {
+		let changed = focused != value
+		let keyboardChanged = self.keyboardShown != keyboardShown
+		let wasFocused = focused
+		focused = value
+		if !value && wasFocused { suspend() }
+		self.keyboardShown = keyboardShown
+		if value, window != nil, !isFirstResponder { becomeFirstResponder() }
+		if keyboardChanged && isFirstResponder { releaseModifiers(); reloadInputViews() }
+		if changed && !value { resignFirstResponder() }
+	}
+
+	func suspend() {
+		focused = false
+		for gesture in gestureRecognizers ?? [] {
+			gesture.isEnabled = false
+			gesture.isEnabled = true
+		}
+		endDrag()
+		releaseModifiers()
+		for code in heldKeys { session?.key(code: code, pressed: false) }
+		heldKeys.removeAll()
+		session?.releaseInput()
+		resignFirstResponder()
+	}
+
+	func insertText(_ text: String) {
+		guard focused else { return }
+		session?.text(text)
+	}
+
+	func deleteBackward() {
+		guard focused else { return }
+		session?.key(code: 42, pressed: true)
+		session?.key(code: 42, pressed: false)
+	}
+
+	override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+		guard focused else { super.pressesBegan(presses, with: event); return }
+		for press in presses {
+			guard let key = press.key else { continue }
+			let code = UInt32(key.keyCode.rawValue)
+			heldKeys.insert(code)
+			session?.key(code: code, pressed: true)
+		}
+	}
+
+	override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) { release(presses) }
+	override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) { release(presses) }
+
+	private func release(_ presses: Set<UIPress>) {
+		for press in presses {
+			guard let key = press.key else { continue }
+			let code = UInt32(key.keyCode.rawValue)
+			if heldKeys.remove(code) != nil { session?.key(code: code, pressed: false) }
+		}
+	}
+
+	override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+		guard focused else {
+			if !(gestureRecognizer is UIHoverGestureRecognizer) { onFocus?() }
+			return false
+		}
+		return true
+	}
+
+	private func point(_ recognizer: UIGestureRecognizer) -> CGPoint {
+		let p = recognizer.location(in: self)
+		return CGPoint(x: min(max(0, p.x), bounds.width), y: min(max(0, p.y), bounds.height))
+	}
+
+	private func click(_ button: UInt32, at point: CGPoint) {
+		guard focused else { return }
+		session?.move(to: point)
+		session?.click(button: button, pressed: true)
+		session?.click(button: button, pressed: false)
+	}
+
+	@objc private func tap(_ gesture: UITapGestureRecognizer) { click(1, at: point(gesture)) }
+	@objc private func rightTap(_ gesture: UITapGestureRecognizer) { click(3, at: point(gesture)) }
+
+	@objc private func drag(_ gesture: UIPanGestureRecognizer) {
+		guard focused else { endDrag(); return }
+		switch gesture.state {
+		case .began:
+			session?.move(to: point(gesture))
+			session?.click(button: 1, pressed: true)
+			dragging = true
+		case .changed: session?.move(to: point(gesture))
+		case .ended, .cancelled, .failed: endDrag()
+		default: break
+		}
+	}
+
+	@objc private func hold(_ gesture: UILongPressGestureRecognizer) {
+		guard focused else { endDrag(); return }
+		switch gesture.state {
+		case .began:
+			session?.move(to: point(gesture))
+			session?.click(button: 1, pressed: true)
+			dragging = true
+		case .changed: session?.move(to: point(gesture))
+		case .ended, .cancelled, .failed: endDrag()
+		default: break
+		}
+	}
+
+	private func endDrag() {
+		if dragging { session?.click(button: 1, pressed: false) }
+		dragging = false
+	}
+
+	@objc private func scroll(_ gesture: UIPanGestureRecognizer) {
+		guard focused else { return }
+		if gesture.state == .began { endDrag(); lastScroll = .zero }
+		let translation = gesture.translation(in: self)
+		let dx = (translation.x - lastScroll.x) / 12
+		let dy = (translation.y - lastScroll.y) / 12
+		let x = Int32(dx.rounded(.towardZero)), y = Int32(dy.rounded(.towardZero))
+		if x != 0 || y != 0 {
+			session?.scroll(x: x, y: y)
+			lastScroll.x += CGFloat(x) * 12
+			lastScroll.y += CGFloat(y) * 12
+		}
+	}
+
+	@objc private func hover(_ gesture: UIHoverGestureRecognizer) {
+		if focused && (gesture.state == .began || gesture.state == .changed) { session?.move(to: point(gesture)) }
+	}
+
+	private lazy var keyToolbar: UIView = {
+		let bar = UIInputView(frame: CGRect(x: 0, y: 0, width: 0, height: 44), inputViewStyle: .keyboard)
+		let row = UIStackView()
+		row.axis = .horizontal
+		row.distribution = .fillEqually
+		row.translatesAutoresizingMaskIntoConstraints = false
+		for (title, code) in [("Esc", UInt32(41)), ("Tab", 43), ("Ctrl", 224), ("Alt", 226), ("Win", 227), ("Left", 80), ("Down", 81), ("Up", 82), ("Right", 79)] {
+			let button = UIButton(type: .system)
+			button.setTitle(title, for: .normal)
+			button.tag = Int(code)
+			button.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
+			button.addTarget(self, action: #selector(toolbarKey(_:)), for: .touchUpInside)
+			row.addArrangedSubview(button)
+		}
+		bar.addSubview(row)
+		NSLayoutConstraint.activate([
+			row.leadingAnchor.constraint(equalTo: bar.leadingAnchor),
+			row.trailingAnchor.constraint(equalTo: bar.trailingAnchor),
+			row.topAnchor.constraint(equalTo: bar.topAnchor),
+			row.heightAnchor.constraint(equalToConstant: 44)
+		])
+		return bar
+	}()
+
+	@objc private func toolbarKey(_ button: UIButton) {
+		guard focused else { return }
+		let code = UInt32(button.tag)
+		if [224, 226, 227].contains(code) {
+			let pressed = !heldModifiers.contains(code)
+			if pressed { heldModifiers.insert(code) } else { heldModifiers.remove(code) }
+			button.backgroundColor = pressed ? .systemBlue : .clear
+			session?.key(code: code, pressed: pressed)
+		} else {
+			session?.key(code: code, pressed: true)
+			session?.key(code: code, pressed: false)
+		}
+	}
+
+	private func releaseModifiers() {
+		for code in heldModifiers { session?.key(code: code, pressed: false) }
+		heldModifiers.removeAll()
+		for row in keyToolbar.subviews {
+			for button in row.subviews { button.backgroundColor = .clear }
+		}
+	}
+}

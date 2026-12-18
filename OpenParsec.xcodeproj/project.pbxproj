@@ -11,6 +11,11 @@
 		A11000000000000000000001 /* KoreanKeyboardRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11000000000000000000002 /* KoreanKeyboardRouter.swift */; };
 		170E0A772BEF5AFF00B0EA32 /* ParsecViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 170E0A762BEF5AFF00B0EA32 /* ParsecViewController.swift */; };
 		D12500000000000000000001 /* StreamViewport.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12500000000000000000002 /* StreamViewport.swift */; };
+		D12600000000000000000001 /* DesktopLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12600000000000000000002 /* DesktopLayout.swift */; };
+		D12700000000000000000001 /* DesktopWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12700000000000000000002 /* DesktopWorkspace.swift */; };
+		D12800000000000000000001 /* DesktopCanvas.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12800000000000000000002 /* DesktopCanvas.swift */; };
+		D12900000000000000000001 /* CompanionSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12900000000000000000002 /* CompanionSession.swift */; };
+		D12A00000000000000000001 /* CompanionPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12A00000000000000000002 /* CompanionPane.swift */; };
 		17374D412CB8E35D00EDCEE7 /* KeyCodeTranslators.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17374D402CB8E35500EDCEE7 /* KeyCodeTranslators.swift */; };
 		17840D1D2CB639530097374B /* ParsecUserData.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17840D1C2CB6394D0097374B /* ParsecUserData.swift */; };
 		17CD1E032BF07BC3003D2102 /* ViewContainerPatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17CD1E022BF07BC3003D2102 /* ViewContainerPatch.swift */; };
@@ -67,6 +72,11 @@
 		A11000000000000000000002 /* KoreanKeyboardRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KoreanKeyboardRouter.swift; sourceTree = "<group>"; };
 		170E0A762BEF5AFF00B0EA32 /* ParsecViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ParsecViewController.swift; sourceTree = "<group>"; };
 		D12500000000000000000002 /* StreamViewport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamViewport.swift; sourceTree = "<group>"; };
+		D12600000000000000000002 /* DesktopLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopLayout.swift; sourceTree = "<group>"; };
+		D12700000000000000000002 /* DesktopWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopWorkspace.swift; sourceTree = "<group>"; };
+		D12800000000000000000002 /* DesktopCanvas.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopCanvas.swift; sourceTree = "<group>"; };
+		D12900000000000000000002 /* CompanionSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionSession.swift; sourceTree = "<group>"; };
+		D12A00000000000000000002 /* CompanionPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionPane.swift; sourceTree = "<group>"; };
 		17374D402CB8E35500EDCEE7 /* KeyCodeTranslators.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyCodeTranslators.swift; sourceTree = "<group>"; };
 		17840D1C2CB6394D0097374B /* ParsecUserData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ParsecUserData.swift; sourceTree = "<group>"; };
 		17CD1E022BF07BC3003D2102 /* ViewContainerPatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewContainerPatch.swift; sourceTree = "<group>"; };
@@ -179,6 +189,11 @@
 				271D14F8292E90EB00D7F1D6 /* ParsecView.swift */,
 				170E0A762BEF5AFF00B0EA32 /* ParsecViewController.swift */,
 				D12500000000000000000002 /* StreamViewport.swift */,
+				D12600000000000000000002 /* DesktopLayout.swift */,
+				D12700000000000000000002 /* DesktopWorkspace.swift */,
+				D12800000000000000000002 /* DesktopCanvas.swift */,
+				D12900000000000000000002 /* CompanionSession.swift */,
+				D12A00000000000000000002 /* CompanionPane.swift */,
 				27E61A99292965FD00FF6563 /* Preview Content */,
 				27E61A93292965FC00FF6563 /* SceneDelegate.swift */,
 				27A267342B1AEAB700F34C63 /* SettingsHandler.swift */,
@@ -323,6 +338,11 @@
 				27A923E229E8FEE900F54BDA /* UIViewControllerWrapper.swift in Sources */,
 				170E0A772BEF5AFF00B0EA32 /* ParsecViewController.swift in Sources */,
 				D12500000000000000000001 /* StreamViewport.swift in Sources */,
+				D12600000000000000000001 /* DesktopLayout.swift in Sources */,
+				D12700000000000000000001 /* DesktopWorkspace.swift in Sources */,
+				D12800000000000000000001 /* DesktopCanvas.swift in Sources */,
+				D12900000000000000000001 /* CompanionSession.swift in Sources */,
+				D12A00000000000000000001 /* CompanionPane.swift in Sources */,
 				27B23A222B1B979C00B52F14 /* ParsecMetalRenderer.swift in Sources */,
 				17840D1D2CB639530097374B /* ParsecUserData.swift in Sources */,
 				27E61A96292965FC00FF6563 /* ContentView.swift in Sources */,
