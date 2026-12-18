@@ -76,6 +76,15 @@ enum StreamViewport {
         return candidates.max(by: { $0.width * $0.height < $1.width * $1.height }) ?? .zero
     }
 
+    // Zoom the existing aspect-fit desktop without stretching its pixels.
+    static func fillScale(host: CGSize, viewport: CGSize) -> CGFloat {
+        guard host.width > 0, host.height > 0, viewport.width > 0, viewport.height > 0 else { return 1 }
+        let x = viewport.width / host.width
+        let y = viewport.height / host.height
+        let factor = max(x, y) / min(x, y)
+        return factor.isFinite ? max(1, factor) : 1
+    }
+
     static func pixelSize(_ size: CGSize, scale: CGFloat) -> CGSize? {
         guard size.width.isFinite, size.height.isFinite, scale.isFinite,
               size.width > 0, size.height > 0, scale > 0 else { return nil }
@@ -106,6 +115,10 @@ struct PostureKeyboardPolicy {
         }
         guard focused else { return nil }
         if leavingAutomaticKeyboard && keyboardVisible { return false }
+        if hardwareKeyboard && automaticallyPresented {
+            automaticallyPresented = false
+            return keyboardVisible ? false : nil
+        }
         guard next == .tabletop, !hardwareKeyboard, !keyboardVisible,
               !manuallyDismissed, !automaticallyPresented else { return nil }
         automaticallyPresented = true

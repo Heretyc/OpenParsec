@@ -1677,6 +1677,17 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 		return true
 	}
 
+	func setDesktopFill(_ fill: Bool) {
+		guard let scrollView = scrollView else { return }
+		let size = scrollView.bounds.size
+		let host = CGSize(width: CGFloat(CParsec.hostWidth), height: CGFloat(CParsec.hostHeight))
+		let scale = fill ? min(scrollView.maximumZoomScale, StreamViewport.fillScale(host: host, viewport: size)) : 1
+		scrollView.setZoomScale(scale, animated: false)
+		scrollView.setContentOffset(CGPoint(x: size.width * (scale - 1) / 2, y: size.height * (scale - 1) / 2), animated: false)
+		positionCursorOverlay()
+		updateRenderScale()
+	}
+
 	func setZoomEnabled(_ enabled: Bool) {
 		// Pinch is driven manually in touchOverlay; just gate it with this flag.
 		zoomEnabled = enabled

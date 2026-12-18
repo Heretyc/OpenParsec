@@ -686,6 +686,14 @@ struct ParsecView: View {
 							.frame(maxWidth: .infinity)
 							.multilineTextAlignment(.center)
 					}
+					Button {
+						parsecViewController.setDesktopFill((parsecViewController.scrollView?.zoomScale ?? 1) <= 1.01)
+						showMenu = false
+					} label: {
+						Label((parsecViewController.scrollView?.zoomScale ?? 1) > 1.01 ? "Fit Desktop" : "Fill Display",
+							systemImage: "arrow.up.left.and.arrow.down.right")
+							.frame(maxWidth: .infinity, minHeight: 44)
+					}
 					Button(action: toggleZoom) {
 						Text("Pinch to Zoom: \(zoomEnabled ? "ON" : "OFF")")
 							.padding(8)

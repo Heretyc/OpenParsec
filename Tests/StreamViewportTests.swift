@@ -78,6 +78,10 @@ struct StreamViewportTests {
               "hardware keyboard users retain the lower trackpad")
         check(keyboard.update(posture: .tabletop, focused: true, hardwareKeyboard: false, keyboardVisible: false) == true,
               "detaching the hardware keyboard enables tabletop typing")
+        check(keyboard.update(posture: .tabletop, focused: true, hardwareKeyboard: true, keyboardVisible: true) == false,
+              "attaching a hardware keyboard recovers the tabletop trackpad")
+        check(keyboard.update(posture: .tabletop, focused: true, hardwareKeyboard: false, keyboardVisible: false) == true,
+              "removing a hardware keyboard restores automatic typing")
         check(keyboard.update(posture: .book, focused: true, hardwareKeyboard: false, keyboardVisible: true) == false,
               "turning to book mode dismisses the automatic keyboard")
         keyboard.userRequestedVisibility(true)
@@ -101,6 +105,12 @@ struct StreamViewportTests {
         check(obscured.videoFrame.isEmpty, "fully obscured window cannot request a video resolution")
         check(StreamViewport.pixelSize(top.size, scale: 2) != StreamViewport.pixelSize(top.size, scale: 3),
               "unchanged point dimensions follow a display scale transition")
+        let hd = CGSize(width: 1920, height: 1080)
+        check(StreamViewport.fillScale(host: hd, viewport: CGSize(width: 960, height: 540)) == 1,
+              "matching aspect ratios do not crop")
+        check(abs(StreamViewport.fillScale(host: hd, viewport: CGSize(width: 960, height: 432)) - 1.25) < 0.001,
+              "wide outer display fills without stretching")
+        check(StreamViewport.fillScale(host: .zero, viewport: portrait.size) == 1, "wait for the first desktop frame")
         let pending = ViewportResolutionUpdate()
         var sent: [Int] = []
         pending.schedule(after: 0.01) { sent.append(1) }
