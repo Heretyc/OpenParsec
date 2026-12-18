@@ -126,8 +126,8 @@ struct DesktopChooser: View {
             .navigationTitle("Add Desktop")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if windowID == nil {
-                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    if windowID == nil { Button("Cancel") { dismiss() } }
                 }
             }
         }

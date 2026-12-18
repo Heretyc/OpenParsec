@@ -481,7 +481,7 @@ final class CompanionSession: ObservableObject {
 	private func sendUserData(_ sdk: OpaquePointer, type: ParsecUserDataType, data: Data) {
 		var bytes = data
 		bytes.append(0)
-		bytes.withUnsafeBytes { buffer in
+		_ = bytes.withUnsafeBytes { buffer in
 			ParsecClientSendUserData(sdk, type.rawValue, buffer.baseAddress?.assumingMemoryBound(to: CChar.self))
 		}
 	}
