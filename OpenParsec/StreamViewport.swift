@@ -158,3 +158,44 @@ final class ViewportResolutionUpdate {
 
     deinit { pending?.cancel() }
 }
+
+struct ResolutionCountdown: Equatable {
+    let start: TimeInterval
+    let end: TimeInterval
+}
+
+enum ResolutionDecision: Equatable {
+    case unchanged
+    case send
+    case wait(ResolutionCountdown)
+}
+
+// One gate per desktop. Host feedback may differ from the requested mode.
+// Only an actual request advances the deadline.
+struct ResolutionGate {
+    private(set) var requested: CGSize?
+    private var sentAt: TimeInterval = 0
+
+    func decision(target: CGSize, now: TimeInterval, interval: TimeInterval) -> ResolutionDecision {
+        guard target.width > 0, target.height > 0, target.width.isFinite, target.height.isFinite,
+              target != requested else { return .unchanged }
+        let end = sentAt + interval
+        guard requested != nil, interval > 0, now < end else { return .send }
+        return .wait(ResolutionCountdown(start: sentAt, end: end))
+    }
+
+    mutating func record(_ size: CGSize, now: TimeInterval) {
+        requested = size
+        sentAt = now
+    }
+}
+
+#if canImport(Combine)
+import Combine
+
+final class ResolutionStatus: ObservableObject {
+    @Published var countdown: ResolutionCountdown?
+    @Published var requested: CGSize?
+    @Published var reported: CGSize?
+}
+#endif

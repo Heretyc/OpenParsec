@@ -111,6 +111,20 @@ struct StreamViewportTests {
         check(abs(StreamViewport.fillScale(host: hd, viewport: CGSize(width: 960, height: 432)) - 1.25) < 0.001,
               "wide outer display fills without stretching")
         check(StreamViewport.fillScale(host: .zero, viewport: portrait.size) == 1, "wait for the first desktop frame")
+        var gate = ResolutionGate()
+        let a = portrait.size, b = landscape.size, c = top.size
+        check(gate.decision(target: a, now: 0, interval: 5) == .send, "first stable request is immediate")
+        gate.record(a, now: 10)
+        let wait = ResolutionDecision.wait(ResolutionCountdown(start: 10, end: 15))
+        check(gate.decision(target: b, now: 11, interval: 5) == wait, "rotation waits")
+        check(gate.decision(target: c, now: 14, interval: 5) == wait, "fold preserves deadline")
+        check(gate.decision(target: a, now: 14, interval: 5) == .unchanged, "returning to original cancels change")
+        check(gate.decision(target: b, now: 14, interval: 0) == .send, "zero removes limit")
+        check(gate.decision(target: c, now: 15, interval: 5) == .send, "latest size eligible at deadline")
+        check(ResolutionGate().decision(target: c, now: 11, interval: 5) == .send, "independent host")
+        gate.record(c, now: 15)
+        check(gate.decision(target: c, now: 35, interval: 5) == .unchanged, "no repeat after host fallback")
+        check(gate.decision(target: .zero, now: 36, interval: 5) == .unchanged, "invalid target ignored")
         let pending = ViewportResolutionUpdate()
         var sent: [Int] = []
         pending.schedule(after: 0.01) { sent.append(1) }
