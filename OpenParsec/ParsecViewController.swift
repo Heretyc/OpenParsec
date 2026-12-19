@@ -112,6 +112,8 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 	private var observedDisplayRate: Int?
 	private var isStreamVisible = false
 	private let resolutionUpdate = ViewportResolutionUpdate()
+	private lazy var resolutionBridge = CParsec.parsecImpl as? ParsecSDKBridge
+	lazy var resolutionStatus = resolutionBridge?.resolutionStatus ?? ResolutionStatus()
 	private var keyboardFrameInScreen: CGRect?
 	private var tabletopTouchpadGesture = false
 	private var directTouchButtonDown = false
@@ -290,6 +292,9 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 
 	override func viewDidLoad() {
 		super.viewDidLoad()
+		for name in [ParsecSDKBridge.videoReady, Notification.Name.resolutionIntervalChanged] {
+			NotificationCenter.default.addObserver(self, selector: #selector(rescheduleResolution), name: name, object: nil)
+		}
 		view.backgroundColor = .black
 
 		// ScrollView Setup
@@ -492,7 +497,7 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		let frame = layout.videoFrame
 		let scale = displayScale
 		guard frame.width > 0, frame.height > 0 else {
-			resolutionUpdate.cancel()
+			cancelResolution()
 			lastViewportLayout = nil
 			flushAllTouches()
 			return
@@ -587,26 +592,75 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		return StreamViewport.layout(in: bounds, partiallyOpen: false, folds: [])
 	}
 
-	private func scheduleClientResolution(for size: CGSize, scale: CGFloat) {
+	private func cancelResolution() {
 		resolutionUpdate.cancel()
-		guard let pixels = StreamViewport.pixelSize(size, scale: scale) else { return }
-		ParsecResolution.updateClientResolution(width: Int(pixels.width), height: Int(pixels.height))
-		resolutionUpdate.schedule { [weak self] in
-			guard let self = self, self.isStreamVisible,
-				self.view.window?.windowScene?.activationState == .foregroundActive,
-				ParsecBackgroundManager.shared.hasActiveConnection else { return }
-			let rate = SettingsHandler.frameRate
-			let rateChanged = SettingsHandler.preferredFramesPerSecond == 0 &&
-				self.lastDisplayRate != nil && self.lastDisplayRate != rate
-			self.lastDisplayRate = rate
-			let current = CGSize(width: DataManager.model.resolutionX, height: DataManager.model.resolutionY)
-			let resize = SettingsHandler.resolution == .client && StreamViewport.needsResolutionUpdate(pixels, current: current)
-			if resize {
-				DataManager.model.resolutionX = Int(pixels.width)
-				DataManager.model.resolutionY = Int(pixels.height)
-			}
-			if resize || rateChanged { CParsec.updateHostVideoConfig() }
+		if resolutionStatus.countdown != nil { resolutionStatus.countdown = nil }
+	}
+
+	@objc private func rescheduleResolution() {
+		guard let layout = lastViewportLayout else { return }
+		scheduleClientResolution(for: layout.videoFrame.size, scale: displayScale)
+	}
+
+	func clientPixels(for size: CGSize, scale: CGFloat) -> CGSize? {
+		var area = size
+		if let window = view.window, let layout = lastViewportLayout {
+			area = StreamViewport.clientArea(layout: layout, window: window.bounds.size,
+				display: window.screen.bounds.size, split: DesktopWorkspace.shared.split != nil)
 		}
+		return StreamViewport.pixelSize(area, scale: scale)
+	}
+
+	func manualResolution(_ choice: ParsecResolution) {
+		cancelResolution()
+		guard let bridge = resolutionBridge, bridge === (CParsec.parsecImpl as? ParsecSDKBridge) else { return }
+		let size = CGSize(width: choice.width, height: choice.height)
+		bridge.resolutionGate.record(size, now: ProcessInfo.processInfo.systemUptime)
+		resolutionStatus.requested = choice == .client ? size : nil
+		DataManager.model.resolutionX = choice.width
+		DataManager.model.resolutionY = choice.height
+	}
+
+	private func scheduleClientResolution(for size: CGSize, scale: CGFloat) {
+		guard let pixels = clientPixels(for: size, scale: scale) else { cancelResolution(); return }
+		ParsecResolution.updateClientResolution(width: Int(pixels.width), height: Int(pixels.height))
+		if resolutionBridge?.resolutionGate.requested == pixels { cancelResolution() }
+		resolutionUpdate.schedule { [weak self] in self?.applyStableResolution(pixels) }
+	}
+
+	private func applyStableResolution(_ pixels: CGSize) {
+		guard isStreamVisible, view.window?.windowScene?.activationState == .foregroundActive,
+			ParsecBackgroundManager.shared.hasActiveConnection, let bridge = resolutionBridge,
+			bridge === (CParsec.parsecImpl as? ParsecSDKBridge), bridge.didSetResolution else {
+			cancelResolution()
+			return
+		}
+		let rate = SettingsHandler.frameRate
+		let rateChanged = SettingsHandler.preferredFramesPerSecond == 0 &&
+			lastDisplayRate != nil && lastDisplayRate != rate
+		lastDisplayRate = rate
+		let now = ProcessInfo.processInfo.systemUptime
+		let interval = SettingsHandler.resolutionInterval(for: bridge.resolutionHost)
+		let decision = SettingsHandler.resolution == .client ?
+			bridge.resolutionGate.decision(target: pixels, now: now, interval: interval) : .unchanged
+		switch decision {
+		case .wait(let countdown):
+			resolutionStatus.countdown = countdown
+			resolutionUpdate.schedule(after: countdown.end - now) { [weak self] in
+				self?.applyStableResolution(pixels)
+			}
+		case .unchanged:
+			cancelResolution()
+		case .send:
+			cancelResolution()
+			DataManager.model.resolutionX = Int(pixels.width)
+			DataManager.model.resolutionY = Int(pixels.height)
+			bridge.updateHostVideoConfig()
+			bridge.resolutionGate.record(pixels, now: now)
+			resolutionStatus.requested = pixels
+			return
+		}
+		if rateChanged { bridge.updateHostVideoConfig() }
 	}
 
 	@objc private func sceneDidBecomeActive(_ notification: Notification) {
@@ -652,7 +706,7 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 	override func viewWillDisappear(_ animated: Bool) {
 		super.viewWillDisappear(animated)
 		isStreamVisible = false
-		resolutionUpdate.cancel()
+		cancelResolution()
 		UIApplication.shared.isIdleTimerDisabled = false
 		stopHardwareKeyboard()
 		flushAllTouches()
@@ -1179,7 +1233,7 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 
 	@objc private func appWillResignActive(_ notification: Notification) {
 		guard let scene = notification.object as? UIScene, scene === view.window?.windowScene else { return }
-		resolutionUpdate.cancel()
+		cancelResolution()
 		flushAllTouches()
 		// Hardware key-ups are dropped while inactive, so release routed keys now.
 		if usesKeyRouter { resetKeyState() }
