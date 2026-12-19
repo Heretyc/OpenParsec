@@ -52,6 +52,8 @@ struct CompanionPane: View {
 				CompanionSurface(session: session, focused: focused,
 					keyboardShown: keyboardShown, connected: session.phase == .connected,
 					retry: retry, onFocus: onFocus)
+				ResolutionMismatchStats(status: session.resolutionStatus)
+					.frame(maxHeight: .infinity, alignment: .top)
 				if let message = connectionMessage {
 					VStack(spacing: 12) {
 						if case .connecting = session.phase { ProgressView().tint(.white) }
@@ -83,6 +85,7 @@ struct CompanionPane: View {
 			.background(Color.black)
 			.clipped()
 		}
+		.overlay(ResolutionStatusToolbar(status: session.resolutionStatus, visible: true))
 		.overlay(Rectangle().stroke(focused ? Color.accentColor : Color.white.opacity(0.2), lineWidth: focused ? 2 : 1).allowsHitTesting(false))
 		.onChange(of: focused) { value in
 			if !value { keyboardShown = false }

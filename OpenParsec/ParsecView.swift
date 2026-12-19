@@ -50,6 +50,9 @@ struct ParsecStatusBar: View {
 						.frame(minWidth: 200, maxWidth: .infinity, maxHeight: 20)
 						.font(.system(size: 10))
 				}
+				if let controller = parsecViewController {
+					ResolutionMismatchStats(status: controller.resolutionStatus)
+				}
 			}
 			.background(Rectangle().fill(Color("BackgroundPrompt").opacity(0.75)))
 			.foregroundColor(Color("Foreground"))
@@ -105,6 +108,11 @@ struct ParsecStatusBar: View {
 
 		var pcs = ParsecClientStatus()
 		var status = CParsec.getStatusEx(&pcs)
+		if status == PARSEC_OK, pcs.decoder.0.width > 0, pcs.decoder.0.height > 0,
+		   let state = parsecViewController?.resolutionStatus {
+			let decoded = CGSize(width: Int(pcs.decoder.0.width), height: Int(pcs.decoder.0.height))
+			if state.reported != decoded { state.reported = decoded }
+		}
 
 		var pipActive = false
 		if #available(iOS 15.0, *) {
@@ -273,6 +281,95 @@ struct ParsecStatusBar: View {
 	}
 
 
+}
+
+struct ResolutionCountdownProgress: View {
+	@ObservedObject var status: ResolutionStatus
+	let width: CGFloat
+
+	var body: some View {
+		if let countdown = status.countdown {
+			TimelineView(.periodic(from: Date(), by: 0.1)) { _ in
+				let duration = max(0.001, countdown.end - countdown.start)
+				let remaining = max(0, min(duration, countdown.end - ProcessInfo.processInfo.systemUptime))
+				ProgressView(value: remaining, total: duration)
+					.progressViewStyle(.linear)
+					.frame(width: width)
+					.accessibilityLabel("Resolution change")
+					.accessibilityValue("\(Int(ceil(remaining))) seconds remaining")
+			}
+			.allowsHitTesting(false)
+		}
+	}
+}
+
+struct ResolutionStatusToolbar: View {
+	@ObservedObject var status: ResolutionStatus
+	let visible: Bool
+
+	var body: some View {
+		if visible && status.countdown != nil {
+			NavigationView {
+				Color.clear
+					.background(ResolutionToolbarBackground())
+					.navigationBarHidden(true)
+					.toolbar {
+						ToolbarItem(placement: .status) {
+							ResolutionCountdownProgress(status: status, width: 120)
+						}
+					}
+			}
+			.navigationViewStyle(.stack)
+			.allowsHitTesting(false)
+		}
+	}
+}
+
+private struct ResolutionToolbarBackground: UIViewControllerRepresentable {
+	func makeUIViewController(context: Context) -> Controller { Controller() }
+	func updateUIViewController(_ controller: Controller, context: Context) {}
+
+	final class Controller: UIViewController {
+		override func loadView() {
+			view = UIView()
+			view.backgroundColor = .clear
+			view.isUserInteractionEnabled = false
+		}
+
+		override func viewWillLayoutSubviews() {
+			super.viewWillLayoutSubviews()
+			guard let navigation = navigationController else { return }
+			navigation.view.backgroundColor = .clear
+			var ancestor = parent
+			while let controller = ancestor, controller !== navigation {
+				controller.view.backgroundColor = .clear
+				ancestor = controller.parent
+			}
+		}
+	}
+}
+
+struct ResolutionMismatchStats: View {
+	@ObservedObject var status: ResolutionStatus
+	@ObservedObject private var settings = SettingsStore.shared
+
+	var body: some View {
+		if settings.showRenderStats,
+		   let requested = status.requested, let reported = status.reported,
+		   requested != reported {
+			Text("Requested \(size(requested)), host \(size(reported))")
+				.font(.system(size: 10))
+				.foregroundColor(Color("Foreground"))
+				.multilineTextAlignment(.center)
+				.frame(maxWidth: .infinity)
+				.background(Color("BackgroundPrompt").opacity(0.75))
+				.allowsHitTesting(false)
+		}
+	}
+
+	private func size(_ value: CGSize) -> String {
+		String(format: "%.0fx%.0f", value.width, value.height)
+	}
 }
 
 // CRITICAL: This class exists to PERSIST the ParsecViewController instance across SwiftUI view updates.
@@ -471,6 +568,9 @@ struct ParsecView: View {
 									.opacity(showMenu ? 1 : 0.25)
 							}
 							.padding()
+							if !showMenu {
+								ResolutionCountdownProgress(status: parsecViewController.resolutionStatus, width: 44)
+							}
 							Spacer()
 						}
 					}
@@ -522,6 +622,10 @@ struct ParsecView: View {
 				}
 			}
 			.padding(streamOverlayInsets)
+			.overlay {
+				ResolutionStatusToolbar(status: parsecViewController.resolutionStatus, visible: showMenu && !hideOverlay)
+					.padding(streamOverlayInsets)
+			}
 			.zIndex(2)
 		}
 		.ignoresSafeArea(.keyboard)
@@ -818,7 +922,7 @@ struct ParsecView: View {
 		DataManager.model.constantFps = SettingsHandler.constantFps
 
 		let viewport = parsecViewController.streamViewportFrame(in: parsecViewController.view.bounds)
-		if let pixels = StreamViewport.pixelSize(viewport.size, scale: parsecViewController.displayScale) {
+		if let pixels = parsecViewController.clientPixels(for: viewport.size, scale: parsecViewController.displayScale) {
 			ParsecResolution.updateClientResolution(width: Int(pixels.width), height: Int(pixels.height))
 		}
 		let viewportBinding = $overlayViewport
@@ -908,8 +1012,7 @@ struct ParsecView: View {
 
 		var hostConfigChanged = false
 		if SettingsHandler.resolution != resolutionAtOpen {
-			DataManager.model.resolutionX = SettingsHandler.resolution.width
-			DataManager.model.resolutionY = SettingsHandler.resolution.height
+			parsecViewController.manualResolution(SettingsHandler.resolution)
 			hostConfigChanged = true
 		}
 		if SettingsHandler.constantFps != DataManager.model.constantFps {
@@ -1035,8 +1138,7 @@ struct ParsecView: View {
 	func changeResolution(res: ParsecResolution) {
         SettingsHandler.resolution = res
 		DispatchQueue.main.async {
-			DataManager.model.resolutionX = res.width
-			DataManager.model.resolutionY = res.height
+			parsecViewController.manualResolution(res)
 			CParsec.updateHostVideoConfig()
 		}
 	}
