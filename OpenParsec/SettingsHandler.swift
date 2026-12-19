@@ -1,14 +1,20 @@
 import Foundation
 import SwiftUI
 
+extension Notification.Name {
+	static let resolutionIntervalChanged = Notification.Name("OpenParsec.resolutionIntervalChanged")
+}
+
 final class SettingsStore: ObservableObject {
 	static let shared = SettingsStore()
 	private let defaults = UserDefaults.standard
+	private let resolutionIntervalLock = NSLock()
 
 	private init() {
 		defaults.register(defaults: [
 			"rendererChoice": RendererType.metal.rawValue,
 			"resolution": ParsecResolution.client.rawValue,
+			"resolutionInterval": 5,
 			"bitrate": 0,
 			"decoder": DecoderPref.h264.rawValue,
 			"cursorMode": CursorMode.touchpad.rawValue,
@@ -61,6 +67,63 @@ final class SettingsStore: ObservableObject {
 	var resolution: ParsecResolution {
 		get { ParsecResolution(rawValue: defaults.string(forKey: "resolution") ?? "") ?? .client }
 		set { store(newValue.rawValue, "resolution") }
+	}
+
+	var defaultResolutionInterval: Int {
+		get {
+			resolutionIntervalLock.lock()
+			defer { resolutionIntervalLock.unlock() }
+			return min(60, max(0, defaults.integer(forKey: "resolutionInterval")))
+		}
+		set {
+			let seconds = min(60, max(0, newValue))
+			resolutionIntervalLock.lock()
+			guard defaults.integer(forKey: "resolutionInterval") != seconds else {
+				resolutionIntervalLock.unlock()
+				return
+			}
+			defaults.set(seconds, forKey: "resolutionInterval")
+			resolutionIntervalLock.unlock()
+			publishResolutionIntervalChange()
+		}
+	}
+
+	func resolutionIntervalOverride(for hostID: String) -> Int? {
+		resolutionIntervalLock.lock()
+		defer { resolutionIntervalLock.unlock() }
+		guard let seconds = (defaults.dictionary(forKey: "resolutionIntervalOverrides") as? [String: Int])?[hostID] else { return nil }
+		return min(60, max(0, seconds))
+	}
+
+	func setResolutionIntervalOverride(_ seconds: Int?, for hostID: String) {
+		guard !hostID.isEmpty else { return }
+		let seconds = seconds.map { min(60, max(0, $0)) }
+		resolutionIntervalLock.lock()
+		var overrides = defaults.dictionary(forKey: "resolutionIntervalOverrides") as? [String: Int] ?? [:]
+		guard overrides[hostID] != seconds else {
+			resolutionIntervalLock.unlock()
+			return
+		}
+		overrides[hostID] = seconds
+		defaults.set(overrides, forKey: "resolutionIntervalOverrides")
+		resolutionIntervalLock.unlock()
+		publishResolutionIntervalChange()
+	}
+
+	func resolutionInterval(for hostID: String) -> TimeInterval {
+		resolutionIntervalLock.lock()
+		defer { resolutionIntervalLock.unlock() }
+		let overrides = defaults.dictionary(forKey: "resolutionIntervalOverrides") as? [String: Int] ?? [:]
+		let seconds = overrides[hostID] ?? defaults.integer(forKey: "resolutionInterval")
+		return TimeInterval(min(60, max(0, seconds)))
+	}
+
+	private func publishResolutionIntervalChange() {
+		let notify = { [self] in
+			objectWillChange.send()
+			NotificationCenter.default.post(name: .resolutionIntervalChanged, object: nil)
+		}
+		if Thread.isMainThread { notify() } else { DispatchQueue.main.async(execute: notify) }
 	}
 
 	var bitrate: Int {
@@ -217,6 +280,7 @@ final class SettingsStore: ObservableObject {
 struct SettingsHandler {
 	static var renderer: RendererType { get { SettingsStore.shared.renderer } set { SettingsStore.shared.renderer = newValue } }
 	static var resolution: ParsecResolution { get { SettingsStore.shared.resolution } set { SettingsStore.shared.resolution = newValue } }
+	static func resolutionInterval(for hostID: String) -> TimeInterval { SettingsStore.shared.resolutionInterval(for: hostID) }
 	static var bitrate: Int { get { SettingsStore.shared.bitrate } set { SettingsStore.shared.bitrate = newValue } }
 	static var decoder: DecoderPref { get { SettingsStore.shared.decoder } set { SettingsStore.shared.decoder = newValue } }
 	static var cursorMode: CursorMode { get { SettingsStore.shared.cursorMode } set { SettingsStore.shared.cursorMode = newValue } }

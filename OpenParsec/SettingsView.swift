@@ -138,6 +138,7 @@ struct SettingsView: View {
 								CatItem("Resolution") {
 									MultiPicker(selection: $settings.resolution, options: resolutionChoices)
 								}
+								ResolutionIntervalSettings()
 								CatItem("Bitrate") {
 									MultiPicker(selection: $settings.bitrate, options: [Choice("Host Default", 0)] + ParsecResolution.bitrates.map { Choice("\($0) Mbps", $0) })
 								}
@@ -275,6 +276,78 @@ struct SettingsView: View {
 		let version = info?["CFBundleShortVersionString"] as? String ?? "Unknown version"
 		let commit = info?["GitCommitInfo"] as? String ?? "Unknown commit"
 		return "Version \(version)-\(commit)"
+	}
+}
+
+private struct ResolutionIntervalSettings: View {
+	@ObservedObject private var settings = SettingsStore.shared
+	@ObservedObject private var workspace = DesktopWorkspace.shared
+	@State private var selectedHostID: String?
+
+	private var hosts: [(id: String, name: String)] {
+		var choices = workspace.hosts.map { (id: $0.id, name: $0.hostname) }
+		if let primaryID = workspace.primaryID, !choices.contains(where: { $0.id == primaryID }) {
+			choices.insert((id: primaryID, name: "Connected Computer"), at: 0)
+		}
+		return choices
+	}
+
+	var body: some View {
+		VStack(alignment: .leading, spacing: 8) {
+			Stepper(value: $settings.defaultResolutionInterval, in: 0...60) {
+				VStack(alignment: .leading, spacing: 2) {
+					Text("Automatic Resolution Cooldown")
+					Text(description(settings.defaultResolutionInterval)).font(.caption).foregroundColor(.secondary)
+				}
+			}
+			.accessibilityValue(description(settings.defaultResolutionInterval))
+			.accessibilityHint("Zero removes the cooldown. Automatic resolution changes remain enabled.")
+			Text("Minimum time between automatic resolution changes when using Client Resolution. Zero means no limit.")
+				.font(.caption)
+				.foregroundColor(.secondary)
+			if !hosts.isEmpty {
+				Picker("Computer Override", selection: $selectedHostID) {
+					Text("Choose Computer").tag(String?.none)
+					ForEach(hosts, id: \.id) { host in
+						Text(host.name).tag(Optional(host.id))
+					}
+				}
+				.pickerStyle(.menu)
+				if let hostID = selectedHostID {
+					let override = settings.resolutionIntervalOverride(for: hostID)
+					let seconds = override ?? settings.defaultResolutionInterval
+					Stepper(value: Binding(get: {
+						settings.resolutionIntervalOverride(for: hostID) ?? settings.defaultResolutionInterval
+					}, set: { settings.setResolutionIntervalOverride($0, for: hostID) }), in: 0...60) {
+						VStack(alignment: .leading, spacing: 2) {
+							Text("Computer Cooldown")
+							Text(override == nil ? "Default: \(description(seconds))" : description(seconds))
+								.font(.caption).foregroundColor(.secondary)
+						}
+					}
+					.accessibilityValue(override == nil ? "Default: \(description(seconds))" : description(seconds))
+					.accessibilityHint("Adjust to save a cooldown for the selected computer. Zero removes the cooldown and keeps automatic resolution changes enabled.")
+					if override != nil {
+						Button("Use Default (\(description(settings.defaultResolutionInterval)))") {
+							settings.setResolutionIntervalOverride(nil, for: hostID)
+						}
+						.accessibilityHint("Removes the selected computer's override.")
+					}
+				}
+			}
+		}
+		.padding(.horizontal)
+		.padding(.vertical, 4)
+		.onAppear {
+			if selectedHostID == nil { selectedHostID = workspace.primaryID ?? hosts.first?.id }
+		}
+		.onChange(of: workspace.primaryID) { primaryID in
+			if selectedHostID == nil { selectedHostID = primaryID ?? hosts.first?.id }
+		}
+	}
+
+	private func description(_ seconds: Int) -> String {
+		seconds == 0 ? "No limit" : "\(seconds) \(seconds == 1 ? "second" : "seconds")"
 	}
 }
 
