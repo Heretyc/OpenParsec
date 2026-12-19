@@ -111,6 +111,16 @@ struct StreamViewportTests {
         check(abs(StreamViewport.fillScale(host: hd, viewport: CGSize(width: 960, height: 432)) - 1.25) < 0.001,
               "wide outer display fills without stretching")
         check(StreamViewport.fillScale(host: .zero, viewport: portrait.size) == 1, "wait for the first desktop frame")
+        for screen in [portrait.size, landscape.size] {
+            let trimmed = StreamViewport.Layout(videoFrame: CGRect(origin: .zero, size: screen).insetBy(dx: 0, dy: 22), trackpadFrame: nil)
+            check(StreamViewport.clientArea(layout: trimmed, window: screen, display: screen, split: false) == screen, "full display ignores chrome")
+            check(StreamViewport.clientArea(layout: trimmed, window: screen, display: screen, split: true) == trimmed.videoFrame.size, "split uses pane")
+            check(StreamViewport.clientArea(layout: trimmed, window: trimmed.videoFrame.size, display: screen, split: false) == trimmed.videoFrame.size, "window uses video area")
+        }
+        for (screen, hinge) in [(portrait, fold), (landscape, vertical)] {
+            let folded = StreamViewport.layout(in: screen, partiallyOpen: true, folds: [hinge])
+            check(StreamViewport.clientArea(layout: folded, window: screen.size, display: screen.size, split: false) == folded.videoFrame.size, "fold uses video panel")
+        }
         var gate = ResolutionGate()
         let a = portrait.size, b = landscape.size, c = top.size
         check(gate.decision(target: a, now: 0, interval: 5) == .send, "first stable request is immediate")

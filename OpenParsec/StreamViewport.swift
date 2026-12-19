@@ -85,6 +85,13 @@ enum StreamViewport {
         return factor.isFinite ? max(1, factor) : 1
     }
 
+    static func clientArea(layout: Layout, window: CGSize, display: CGSize, split: Bool) -> CGSize {
+        guard layout.posture == .flat, !split, window.width > 0, window.height > 0,
+              abs(window.width - display.width) < 1, abs(window.height - display.height) < 1
+        else { return layout.videoFrame.size }
+        return display
+    }
+
     static func pixelSize(_ size: CGSize, scale: CGFloat) -> CGSize? {
         guard size.width.isFinite, size.height.isFinite, scale.isFinite,
               size.width > 0, size.height > 0, scale > 0 else { return nil }
