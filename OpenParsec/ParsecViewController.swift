@@ -185,6 +185,7 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		fullscreenHostID = hostID
 		fullscreen = AdaptiveDisplay.fullscreen(hostID)
 		super.init(nibName: nil, bundle: nil)
+		zoomEnabled = adaptive
 
 		let update: () -> Void = { [weak self] in self?.updateImage() }
 		let metal = SettingsHandler.renderer == .metal ? ParsecMetalViewController(viewController: self, updateImage: update) : nil
@@ -1832,6 +1833,10 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 		AdaptiveDisplay.setFullscreen(value, fullscreenHostID)
 		relativeDesktopZoom = 1
 		applyAdaptiveDesktopZoom()
+		if keyboardVisible, let keyboardFrame = keyboardFrameInScreen {
+			keyboardWillShow(notification: NSNotification(name: UIResponder.keyboardWillChangeFrameNotification,
+				object: nil, userInfo: [UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: keyboardFrame)]))
+		}
 	}
 
 	private func applyAdaptiveDesktopZoom() {
@@ -1846,11 +1851,14 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 		scrollView.minimumZoomScale = desktopBaseZoom
 		scrollView.setZoomScale(desktopBaseZoom * relativeDesktopZoom, animated: false)
 		if fullscreen || scrollView.zoomScale > 1 {
+			pinnedToKeyboard = false
+			scrollView.contentInset.top = 0
 			centerViewportOnCursorPos()
 		} else {
 			scrollView.setContentOffset(clampedDesktopOffset(.zero), animated: false)
 		}
 		setPanHandleAxes()
+		updatePanHandle()
 		positionCursorOverlay()
 		updateRenderScale()
 	}
