@@ -551,7 +551,10 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		applyFrameRate()
 		CParsec.setFrame(frame.width, frame.height, scale)
 		if adaptive {
-			cursorContentPos = clampToContent(CGPoint(x: CGFloat(CParsec.mouseInfo.mouseX), y: CGFloat(CParsec.mouseInfo.mouseY)))
+			let pointer = CParsec.mouseInfo
+			cursorContentPos = pointer.cursorHidden || pointer.mousePositionRelative || pointer.cursorImg == nil
+				? CGPoint(x: frame.width / 2, y: frame.height / 2)
+				: clampToContent(CGPoint(x: CGFloat(pointer.mouseX), y: CGFloat(pointer.mouseY)))
 			applyAdaptiveDesktopZoom()
 		} else {
 			cursorContentPos = clampToContent(cursorContentPos)

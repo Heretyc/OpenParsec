@@ -414,7 +414,8 @@ private final class CompanionViewController: UIViewController {
 			(notification.userInfo?[UIResponder.keyboardIsLocalUserInfoKey] as? Bool) != false,
 			let frame = (notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue else { return }
 		keyboardFrameInScreen = frame
-		updateViewport(followCursor: true)
+		let cursor = session.cursor
+		updateViewport(followCursor: !cursor.hidden && !cursor.relative && cursor.image != nil)
 	}
 
 	@objc private func keyboardHidden(_ notification: Notification) {
@@ -430,8 +431,13 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 	var onZoom: ((CGFloat, CGPoint) -> Void)?
 	var onViewportPan: ((CGPoint) -> Void)?
 	var viewportGesturesEnabled = false {
-		didSet { viewportPanButton?.isHidden = !viewportGesturesEnabled }
+		didSet {
+			viewportPanButton?.isHidden = !viewportGesturesEnabled
+			for gesture in viewportRecognizers { gesture.isEnabled = viewportGesturesEnabled }
+			if !viewportGesturesEnabled { pinching = false }
+		}
 	}
+	private var viewportRecognizers: [UIGestureRecognizer] = []
 	private var hasDesktopFocus = false
 	private var keyboardShown = false
 	private var heldKeys = Set<UInt32>()
@@ -474,6 +480,8 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 		let viewportPan = UIPanGestureRecognizer(target: self, action: #selector(viewportPan(_:)))
 		viewportPan.minimumNumberOfTouches = 3
 		viewportPan.maximumNumberOfTouches = 3
+		viewportRecognizers = [pinch, viewportPan]
+		for gesture in viewportRecognizers { gesture.isEnabled = viewportGesturesEnabled }
 		for gesture in [tap, rightTap, drag, hold, scroll, hover, pinch, viewportPan] {
 			gesture.delegate = self
 			addGestureRecognizer(gesture)
@@ -504,8 +512,9 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 		hasDesktopFocus = false
 		pinching = false
 		for gesture in gestureRecognizers ?? [] {
+			let enabled = gesture.isEnabled
 			gesture.isEnabled = false
-			gesture.isEnabled = true
+			gesture.isEnabled = enabled
 		}
 		endDrag()
 		releaseModifiers()
