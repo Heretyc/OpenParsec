@@ -36,7 +36,8 @@ struct DesktopCanvas<Primary: View>: View {
             .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
             .background(DivisionReader(divisions: $divisions))
         }
-        .ignoresSafeArea(.keyboard, edges: workspace.primaryID != nil && workspace.focus == nil ? .bottom : [])
+        .ignoresSafeArea(.keyboard, edges: (workspace.primaryID != nil && workspace.focus == nil)
+            || (workspace.focus == DesktopWorkspace.splitID && workspace.adaptiveSplit) ? .bottom : [])
         .background(Color.black.ignoresSafeArea())
         .alert("Window unavailable", isPresented: Binding(get: { workspace.notice != nil }, set: {
             if !$0 { workspace.notice = nil }

@@ -67,6 +67,7 @@ private final class CompanionSDKStorage {
 // to the primary session's model, clipboard, audio engine or input observers.
 final class CompanionSession: ObservableObject {
 	let hostID: String
+	let adaptive: Bool
 	let resolutionStatus = ResolutionStatus()
 	@Published private(set) var phase: CompanionConnectionPhase = .idle
 	@Published private(set) var cursor = CompanionCursor()
@@ -86,6 +87,7 @@ final class CompanionSession: ObservableObject {
 	private var generation = 0
 	private var viewport = CGSize(width: 640, height: 480)
 	private var measuredViewport = false
+	private var adaptiveTarget = AdaptiveTarget()
 	private var viewportStableAt: TimeInterval = 0
 	private var displayScale: CGFloat = 1
 	private var pointer = CompanionCursor()
@@ -112,6 +114,7 @@ final class CompanionSession: ObservableObject {
 
 	init(hostID: String) {
 		self.hostID = hostID
+		adaptive = AdaptiveDisplay.enabled
 		wantsH265 = SettingsHandler.decoder == .h265
 		preferredBitrate = SettingsHandler.bitrate
 		preferredFPS = SettingsHandler.preferredFramesPerSecond
@@ -236,7 +239,7 @@ final class CompanionSession: ObservableObject {
 		}
 	}
 
-	func resize(points: CGSize, scale: CGFloat) {
+	func resize(points: CGSize, scale: CGFloat, innerPixels: CGSize? = nil) {
 		guard points.width.isFinite, points.height.isFinite, scale.isFinite,
 			points.width >= 1, points.height >= 1, scale > 0,
 			points.width * scale <= 32768, points.height * scale <= 32768 else {
@@ -248,7 +251,9 @@ final class CompanionSession: ObservableObject {
 			return
 		}
 		lock.lock()
-		guard !measuredViewport || viewport != points || displayScale != scale else { lock.unlock(); return }
+		let previousTarget = adaptiveTarget.resolve(nil)
+		let target = adaptive ? adaptiveTarget.resolve(innerPixels) : nil
+		guard !measuredViewport || viewport != points || displayScale != scale || target != previousTarget else { lock.unlock(); return }
 		viewport = points
 		measuredViewport = true
 		viewportStableAt = ProcessInfo.processInfo.systemUptime + 0.25
@@ -518,9 +523,18 @@ final class CompanionSession: ObservableObject {
 		}
 		let target: CGSize
 		if preferredResolution == .client {
-			guard measuredViewport,
-				let size = StreamViewport.pixelSize(viewport, scale: displayScale) else { return }
-			target = size
+			if adaptive {
+				guard let size = adaptiveTarget.resolve(nil) else {
+					if !modePreferencesApplied { applyPreferences(&config, sdk: sdk) }
+					publish(generation) { $0.resolutionStatus.countdown = nil }
+					return
+				}
+				target = size
+			} else {
+				guard measuredViewport,
+					let size = StreamViewport.pixelSize(viewport, scale: displayScale) else { return }
+				target = size
+			}
 		} else if preferredResolution != .host {
 			target = CGSize(width: preferredResolution.width, height: preferredResolution.height)
 		} else {

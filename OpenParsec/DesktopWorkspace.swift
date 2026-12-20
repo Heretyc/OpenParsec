@@ -8,6 +8,7 @@ final class DesktopWorkspace: ObservableObject {
     static let newDesktop = "com.aigch.OpenParsec.desktop"
     static let splitID = "split"
     @Published var hosts: [IdentifiableHostInfo] = []
+    private(set) var adaptiveSplit = false
     @Published var split: IdentifiableHostInfo?
     @Published var windows: [String: IdentifiableHostInfo] = [:]
     @Published var focus: String? {
@@ -38,6 +39,7 @@ final class DesktopWorkspace: ObservableObject {
         arrangement = .automatic
         fraction = 0.5
         swapped = false
+        adaptiveSplit = AdaptiveDisplay.enabled
         split = host
         focus = Self.splitID
     }

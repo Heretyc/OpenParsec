@@ -10,6 +10,7 @@ struct CompanionPane: View {
 	let onClose: () -> Void
 	@StateObject private var session: CompanionSession
 	@State private var keyboardShown = false
+	@State private var fullscreen: Bool
 	@State private var retry = 0
 
 	init(host: IdentifiableHostInfo, focused: Bool, onFocus: @escaping () -> Void, onClose: @escaping () -> Void) {
@@ -18,6 +19,7 @@ struct CompanionPane: View {
 		self.onFocus = onFocus
 		self.onClose = onClose
 		_session = StateObject(wrappedValue: CompanionSession(hostID: host.id))
+		_fullscreen = State(initialValue: AdaptiveDisplay.fullscreen(host.id))
 	}
 
 	var body: some View {
@@ -31,6 +33,20 @@ struct CompanionPane: View {
 					.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
 				}
 				.accessibilityLabel("Focus " + host.hostname)
+				if session.adaptive {
+					Button {
+						fullscreen.toggle()
+						AdaptiveDisplay.setFullscreen(fullscreen, host.id)
+					} label: {
+						HStack(spacing: 5) {
+							Image(systemName: fullscreen ? "checkmark.square.fill" : "square")
+							Text("Fullscreen").font(.caption)
+						}
+						.frame(minHeight: 44)
+					}
+					.accessibilityLabel("Fullscreen")
+					.accessibilityValue(fullscreen ? "On" : "Off")
+				}
 				Button {
 					onFocus()
 					keyboardShown.toggle()
@@ -50,6 +66,7 @@ struct CompanionPane: View {
 
 			ZStack {
 				CompanionSurface(session: session, focused: focused,
+					fullscreen: fullscreen,
 					keyboardShown: keyboardShown, connected: session.phase == .connected,
 					retry: retry, onFocus: onFocus)
 				ResolutionMismatchStats(status: session.resolutionStatus)
@@ -85,6 +102,7 @@ struct CompanionPane: View {
 			.background(Color.black)
 			.clipped()
 		}
+		.ignoresSafeArea(.keyboard, edges: session.adaptive ? .bottom : [])
 		.overlay(ResolutionStatusToolbar(status: session.resolutionStatus, visible: true))
 		.overlay(Rectangle().stroke(focused ? Color.accentColor : Color.white.opacity(0.2), lineWidth: focused ? 2 : 1).allowsHitTesting(false))
 		.onChange(of: focused) { value in
@@ -106,6 +124,7 @@ struct CompanionPane: View {
 private struct CompanionSurface: UIViewControllerRepresentable {
 	let session: CompanionSession
 	let focused: Bool
+	let fullscreen: Bool
 	let keyboardShown: Bool
 	let connected: Bool
 	let retry: Int
@@ -116,7 +135,7 @@ private struct CompanionSurface: UIViewControllerRepresentable {
 	}
 
 	func updateUIViewController(_ controller: CompanionViewController, context: Context) {
-		controller.apply(focused: focused, keyboardShown: keyboardShown,
+		controller.apply(focused: focused, fullscreen: fullscreen, keyboardShown: keyboardShown,
 			connected: connected, retry: retry, onFocus: onFocus)
 	}
 
@@ -140,6 +159,7 @@ private final class CompanionMetalView: MTKView {
 private final class CompanionViewController: UIViewController {
 	private let session: CompanionSession
 	private let surface = CompanionMetalView(frame: .zero, device: nil)
+	private let desktop = UIView()
 	private let cursor = UIImageView()
 	private let input = CompanionInputView()
 	private var renderer: ParsecMetalRenderer?
@@ -154,6 +174,13 @@ private final class CompanionViewController: UIViewController {
 	private var lastRunning: Bool?
 	private var lastFrameRate = 0
 	private var rendering = false
+	private var fullscreen = false
+	private var relativeZoom: CGFloat = 1
+	private var viewportOffset = CGPoint.zero
+	private var viewportSize = CGSize.zero
+	private var pictureSize = CGSize.zero
+	private var lastCursorPosition: CGPoint?
+	private var keyboardFrameInScreen: CGRect?
 
 	init(session: CompanionSession) {
 		self.session = session
@@ -181,15 +208,26 @@ private final class CompanionViewController: UIViewController {
 			self?.view.setNeedsLayout()
 			self?.updateActivity()
 		}
-		view.addSubview(surface)
+		view.addSubview(desktop)
+		desktop.addSubview(surface)
 		cursor.isUserInteractionEnabled = false
-		view.addSubview(cursor)
+		desktop.addSubview(cursor)
 		input.session = session
+		input.remotePoint = { [weak self] point in
+			guard let self = self else { return point }
+			return self.desktop.convert(point, from: self.input)
+		}
+		input.onZoom = { [weak self] factor, anchor in self?.zoom(by: factor, anchor: anchor) }
+		input.onViewportPan = { [weak self] delta in self?.pan(by: delta) }
 		view.addSubview(input)
 		for name in [UIScene.didActivateNotification, UIScene.willDeactivateNotification] {
 			NotificationCenter.default.addObserver(self, selector: #selector(sceneActivity(_:)), name: name, object: nil)
 		}
+		NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+		NotificationCenter.default.addObserver(self, selector: #selector(keyboardHidden(_:)), name: UIResponder.keyboardWillHideNotification, object: nil)
 	}
+
+	deinit { NotificationCenter.default.removeObserver(self) }
 
 	@objc private func sceneActivity(_ notification: Notification) {
 		guard let scene = notification.object as? UIWindowScene, scene === view.window?.windowScene else { return }
@@ -211,20 +249,30 @@ private final class CompanionViewController: UIViewController {
 
 	override func viewDidLayoutSubviews() {
 		super.viewDidLayoutSubviews()
-		surface.frame = view.bounds
 		input.frame = view.bounds
+		desktop.bounds = view.bounds
+		surface.frame = desktop.bounds
 		let scale = max(1, view.traitCollection.displayScale)
 		surface.contentScaleFactor = scale
-		session.resize(points: surface.bounds.size, scale: scale)
+		session.resize(points: surface.bounds.size, scale: scale,
+			innerPixels: AdaptiveDisplay.innerPixels(view.window))
+		updateViewport()
 		updateCursor()
 	}
 
-	func apply(focused: Bool, keyboardShown: Bool, connected: Bool, retry: Int, onFocus: @escaping () -> Void) {
+	func apply(focused: Bool, fullscreen: Bool, keyboardShown: Bool, connected: Bool, retry: Int, onFocus: @escaping () -> Void) {
 		loadViewIfNeeded()
 		guard !closed else { return }
 		self.connected = connected
 		requestedFocus = focused
 		requestedKeyboard = keyboardShown
+		let fill = session.adaptive && fullscreen
+		if self.fullscreen != fill {
+			self.fullscreen = fill
+			relativeZoom = 1
+			viewportSize = .zero
+		}
+		input.viewportGesturesEnabled = session.adaptive
 		input.onFocus = onFocus
 		if self.retry != retry {
 			self.retry = retry
@@ -234,6 +282,8 @@ private final class CompanionViewController: UIViewController {
 			started = false
 			lastRunning = nil
 		}
+		if !focused || !keyboardShown { keyboardFrameInScreen = nil }
+		updateViewport()
 		updateActivity()
 	}
 
@@ -280,22 +330,116 @@ private final class CompanionViewController: UIViewController {
 	private func updateCursor() {
 		let state = session.cursor
 		cursor.isHidden = state.hidden || state.image == nil
+		let moved = lastCursorPosition != state.position
+		lastCursorPosition = state.position
+		updateViewport(followCursor: moved && !state.hidden && !state.relative)
 		guard let image = state.image else { return }
 		cursor.image = UIImage(cgImage: image)
 		cursor.frame = CGRect(x: state.position.x - state.hotspot.x,
 			y: state.position.y - state.hotspot.y, width: CGFloat(image.width), height: CGFloat(image.height))
+	}
+
+	private var visibleViewport: CGRect {
+		guard requestedFocus, requestedKeyboard, let frame = keyboardFrameInScreen,
+			let screen = view.window?.screen else { return view.bounds }
+		let keyboard = view.convert(frame, from: screen.coordinateSpace)
+		let overlap = view.bounds.intersection(keyboard)
+		guard !overlap.isNull, overlap.width >= view.bounds.width * 0.8,
+			overlap.maxY >= view.bounds.maxY - 1 else { return view.bounds }
+		return CGRect(x: 0, y: 0, width: view.bounds.width, height: max(1, overlap.minY))
+	}
+
+	private var localZoom: CGFloat {
+		let base = fullscreen ? StreamViewport.fillScale(host: session.hostSize, viewport: view.bounds.size) : 1
+		return base * relativeZoom
+	}
+
+	private func updateViewport(followCursor: Bool = false) {
+		let size = view.bounds.size
+		guard session.adaptive else {
+			desktop.transform = .identity
+			desktop.center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+			return
+		}
+		let host = session.hostSize
+		guard size.width > 0, size.height > 0, host.width > 0, host.height > 0 else { return }
+		let visible = visibleViewport
+		let zoom = localZoom
+		let fit = min(size.width / host.width, size.height / host.height)
+		let picture = CGRect(x: (size.width - host.width * fit) / 2,
+			y: (size.height - host.height * fit) / 2, width: host.width * fit, height: host.height * fit)
+		let geometryChanged = viewportSize != size || pictureSize != host
+		if geometryChanged {
+			viewportSize = size
+			pictureSize = host
+			viewportOffset = CGPoint(x: size.width * zoom / 2 - visible.midX,
+				y: size.height * zoom / 2 - visible.midY)
+		}
+		let cursor = session.cursor
+		if followCursor || (geometryChanged && !cursor.hidden && !cursor.relative && cursor.image != nil) {
+			viewportOffset = CGPoint(x: session.cursor.position.x * zoom - visible.midX,
+				y: session.cursor.position.y * zoom - visible.midY)
+		}
+		func offset(_ value: CGFloat, lower: CGFloat, upper: CGFloat, visibleMin: CGFloat, visibleMax: CGFloat) -> CGFloat {
+			let minimum = lower * zoom - visibleMin
+			let maximum = upper * zoom - visibleMax
+			return minimum <= maximum ? min(max(value, minimum), maximum) : (minimum + maximum) / 2
+		}
+		viewportOffset.x = offset(viewportOffset.x, lower: picture.minX, upper: picture.maxX,
+			visibleMin: visible.minX, visibleMax: visible.maxX)
+		viewportOffset.y = offset(viewportOffset.y, lower: picture.minY, upper: picture.maxY,
+			visibleMin: visible.minY, visibleMax: visible.maxY)
+		desktop.transform = CGAffineTransform(scaleX: zoom, y: zoom)
+		desktop.center = CGPoint(x: size.width * zoom / 2 - viewportOffset.x,
+			y: size.height * zoom / 2 - viewportOffset.y)
+	}
+
+	private func zoom(by factor: CGFloat, anchor: CGPoint) {
+		guard session.adaptive, factor.isFinite, factor > 0, view.bounds.width > 0, view.bounds.height > 0 else { return }
+		let point = desktop.convert(anchor, from: input)
+		relativeZoom = min(max(relativeZoom * factor, 1), 5)
+		viewportOffset = CGPoint(x: point.x * localZoom - anchor.x, y: point.y * localZoom - anchor.y)
+		updateViewport()
+	}
+
+	private func pan(by delta: CGPoint) {
+		guard session.adaptive else { return }
+		viewportOffset.x -= delta.x
+		viewportOffset.y -= delta.y
+		updateViewport()
+	}
+
+	@objc private func keyboardChanged(_ notification: Notification) {
+		guard requestedFocus, requestedKeyboard, input.isFirstResponder,
+			(notification.userInfo?[UIResponder.keyboardIsLocalUserInfoKey] as? Bool) != false,
+			let frame = (notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue else { return }
+		keyboardFrameInScreen = frame
+		updateViewport(followCursor: true)
+	}
+
+	@objc private func keyboardHidden(_ notification: Notification) {
+		keyboardFrameInScreen = nil
+		updateViewport()
 	}
 }
 
 private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 	weak var session: CompanionSession?
 	var onFocus: (() -> Void)?
+	var remotePoint: ((CGPoint) -> CGPoint)?
+	var onZoom: ((CGFloat, CGPoint) -> Void)?
+	var onViewportPan: ((CGPoint) -> Void)?
+	var viewportGesturesEnabled = false {
+		didSet { viewportPanButton?.isHidden = !viewportGesturesEnabled }
+	}
 	private var hasDesktopFocus = false
 	private var keyboardShown = false
 	private var heldKeys = Set<UInt32>()
 	private var heldModifiers = Set<UInt32>()
 	private var dragging = false
 	private var lastScroll = CGPoint.zero
+	private var pinching = false
+	private var viewportPanButton: UIButton?
 	private let hiddenKeyboard = UIView(frame: .zero)
 	var hasText: Bool { true }
 	var autocorrectionType: UITextAutocorrectionType = .no
@@ -326,7 +470,11 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 		scroll.minimumNumberOfTouches = 2
 		scroll.maximumNumberOfTouches = 2
 		let hover = UIHoverGestureRecognizer(target: self, action: #selector(hover(_:)))
-		for gesture in [tap, rightTap, drag, hold, scroll, hover] {
+		let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinch(_:)))
+		let viewportPan = UIPanGestureRecognizer(target: self, action: #selector(viewportPan(_:)))
+		viewportPan.minimumNumberOfTouches = 3
+		viewportPan.maximumNumberOfTouches = 3
+		for gesture in [tap, rightTap, drag, hold, scroll, hover, pinch, viewportPan] {
 			gesture.delegate = self
 			addGestureRecognizer(gesture)
 		}
@@ -354,6 +502,7 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 
 	func suspend() {
 		hasDesktopFocus = false
+		pinching = false
 		for gesture in gestureRecognizers ?? [] {
 			gesture.isEnabled = false
 			gesture.isEnabled = true
@@ -407,7 +556,8 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 	}
 
 	private func point(_ recognizer: UIGestureRecognizer) -> CGPoint {
-		let p = recognizer.location(in: self)
+		let local = recognizer.location(in: self)
+		let p = remotePoint?(local) ?? local
 		return CGPoint(x: min(max(0, p.x), bounds.width), y: min(max(0, p.y), bounds.height))
 	}
 
@@ -456,6 +606,7 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 		guard hasDesktopFocus else { return }
 		if gesture.state == .began { endDrag(); lastScroll = .zero }
 		let translation = gesture.translation(in: self)
+		if pinching { lastScroll = translation; return }
 		let dx = (translation.x - lastScroll.x) / 12
 		let dy = (translation.y - lastScroll.y) / 12
 		let x = Int32(dx.rounded(.towardZero)), y = Int32(dy.rounded(.towardZero))
@@ -470,6 +621,30 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 		if hasDesktopFocus && (gesture.state == .began || gesture.state == .changed) { session?.move(to: point(gesture)) }
 	}
 
+	func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+		gestureRecognizer is UIPinchGestureRecognizer || otherGestureRecognizer is UIPinchGestureRecognizer
+	}
+
+	@objc private func pinch(_ gesture: UIPinchGestureRecognizer) {
+		guard hasDesktopFocus, viewportGesturesEnabled else { return }
+		if gesture.state == .ended || gesture.state == .cancelled || gesture.state == .failed {
+			pinching = false
+			return
+		}
+		guard pinching || abs(gesture.scale - 1) >= 0.035 else { return }
+		pinching = true
+		endDrag()
+		onZoom?(gesture.scale, gesture.location(in: self))
+		gesture.scale = 1
+	}
+
+	@objc private func viewportPan(_ gesture: UIPanGestureRecognizer) {
+		guard hasDesktopFocus, viewportGesturesEnabled else { return }
+		endDrag()
+		onViewportPan?(gesture.translation(in: self))
+		gesture.setTranslation(.zero, in: self)
+	}
+
 	private lazy var keyToolbar: UIView = {
 		let bar = UIInputView(frame: CGRect(x: 0, y: 0, width: 0, height: 44), inputViewStyle: .keyboard)
 		let scroll = UIScrollView()
@@ -479,6 +654,14 @@ private final class CompanionInputView: UIView, UIKeyInput, UIGestureRecognizerD
 		row.axis = .horizontal
 		row.distribution = .fillEqually
 		row.translatesAutoresizingMaskIntoConstraints = false
+		let pan = UIButton(type: .system)
+		viewportPanButton = pan
+		pan.isHidden = !viewportGesturesEnabled
+		pan.setImage(UIImage(systemName: "arrow.up.and.down.and.arrow.left.and.right"), for: .normal)
+		pan.accessibilityLabel = "Move screen"
+		if viewportGesturesEnabled { pan.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true }
+		pan.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(viewportPan(_:))))
+		row.addArrangedSubview(pan)
 		for (title, code) in [("Esc", UInt32(41)), ("Tab", 43), ("Ctrl", 224), ("Alt", 226), ("Win", 227), ("Left", 80), ("Down", 81), ("Up", 82), ("Right", 79)] {
 			let button = UIButton(type: .system)
 			button.setTitle(title, for: .normal)
