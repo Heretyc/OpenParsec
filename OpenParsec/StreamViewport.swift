@@ -206,3 +206,16 @@ final class ResolutionStatus: ObservableObject {
     @Published var reported: CGSize?
 }
 #endif
+
+// Keep the first inner panel measurement for the lifetime of a connection.
+struct AdaptiveTarget {
+    private(set) var pixels: CGSize?
+
+    mutating func resolve(_ inner: CGSize?) -> CGSize? {
+        if pixels == nil, let inner = inner, inner.width.isFinite, inner.height.isFinite,
+           inner.width > 0, inner.height > 0 {
+            pixels = CGSize(width: max(inner.width, inner.height), height: min(inner.width, inner.height))
+        }
+        return pixels
+    }
+}

@@ -121,6 +121,12 @@ struct StreamViewportTests {
             let folded = StreamViewport.layout(in: screen, partiallyOpen: true, folds: [hinge])
             check(StreamViewport.clientArea(layout: folded, window: screen.size, display: screen.size, split: false) == folded.videoFrame.size, "fold uses video panel")
         }
+        var lock = AdaptiveTarget()
+        check(lock.resolve(nil) == nil, "outer display leaves host unchanged")
+        check(lock.resolve(.zero) == nil, "transient empty display ignored")
+        check(lock.resolve(portrait.size) == landscape.size, "inner pixels normalized to landscape")
+        check(lock.resolve(nil) == landscape.size, "closing preserves target")
+        check(lock.resolve(top.size) == landscape.size, "resizing cannot change target")
         var gate = ResolutionGate()
         let a = portrait.size, b = landscape.size, c = top.size
         check(gate.decision(target: a, now: 0, interval: 5) == .send, "first stable request is immediate")
