@@ -1,5 +1,7 @@
 import Foundation
 import SwiftUI
+import UIKit
+import Darwin
 
 extension Notification.Name {
 	static let resolutionIntervalChanged = Notification.Name("OpenParsec.resolutionIntervalChanged")
@@ -15,6 +17,7 @@ final class SettingsStore: ObservableObject {
 			"rendererChoice": RendererType.metal.rawValue,
 			"resolution": ParsecResolution.client.rawValue,
 			"resolutionInterval": 5,
+			"adaptiveFullscreen": true,
 			"bitrate": 0,
 			"decoder": DecoderPref.h264.rawValue,
 			"cursorMode": CursorMode.touchpad.rawValue,
@@ -67,6 +70,11 @@ final class SettingsStore: ObservableObject {
 	var resolution: ParsecResolution {
 		get { ParsecResolution(rawValue: defaults.string(forKey: "resolution") ?? "") ?? .client }
 		set { store(newValue.rawValue, "resolution") }
+	}
+
+	var adaptiveFullscreen: Bool {
+		get { defaults.bool(forKey: "adaptiveFullscreen") }
+		set { store(newValue, "adaptiveFullscreen") }
 	}
 
 	var defaultResolutionInterval: Int {
@@ -274,6 +282,56 @@ final class SettingsStore: ObservableObject {
 	var constantFps: Bool {
 		get { defaults.bool(forKey: "savedConstantFps") }
 		set { store(newValue, "savedConstantFps") }
+	}
+}
+
+enum AdaptiveDisplay {
+	static let isDuo: Bool = {
+		#if targetEnvironment(simulator)
+		let model = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] ?? ""
+		#else
+		var system = utsname()
+		guard uname(&system) == 0 else { return false }
+		let model = withUnsafePointer(to: &system.machine) {
+			String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self))
+		}
+		#endif
+		return model == "iPhone19,4"
+	}()
+
+	static var enabled: Bool {
+		get { isDuo && SettingsStore.shared.adaptiveFullscreen }
+		set { SettingsStore.shared.adaptiveFullscreen = newValue }
+	}
+
+	static func innerPixels(_ window: UIWindow?) -> CGSize? {
+		guard isDuo, let scene = window?.windowScene,
+			  scene.session.role == .windowApplication else { return nil }
+		// Read the scene's physical display on every call. Split View changes the
+		// window size, while native bounds continue to identify the inner panel.
+		let native = scene.screen.nativeBounds.size
+		let landscape = CGSize(width: max(native.width, native.height), height: min(native.width, native.height))
+		guard landscape == CGSize(width: 2670, height: 1878) else { return nil }
+		return landscape
+	}
+
+	private static let fullscreenLock = NSLock()
+	private static let fullscreenKey = "adaptiveFullscreenHosts"
+
+	static func fullscreen(_ hostID: String) -> Bool {
+		fullscreenLock.lock()
+		defer { fullscreenLock.unlock() }
+		let preferences = UserDefaults.standard.dictionary(forKey: fullscreenKey) as? [String: Bool] ?? [:]
+		return preferences[hostID] ?? true
+	}
+
+	static func setFullscreen(_ value: Bool, _ hostID: String) {
+		guard !hostID.isEmpty else { return }
+		fullscreenLock.lock()
+		defer { fullscreenLock.unlock() }
+		var preferences = UserDefaults.standard.dictionary(forKey: fullscreenKey) as? [String: Bool] ?? [:]
+		preferences[hostID] = value
+		UserDefaults.standard.set(preferences, forKey: fullscreenKey)
 	}
 }
 

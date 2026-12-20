@@ -128,6 +128,15 @@ struct SettingsView: View {
 							}
 							CatTitle("Video")
 							CatList {
+								if AdaptiveDisplay.isDuo {
+									CatItem("Adaptive Fullscreen") {
+										Toggle("", isOn: $settings.adaptiveFullscreen)
+											.frame(width: 80)
+									}
+									Text("Zoom to fill each desktop. Client Resolution uses the inner display in landscape. Changes apply to new sessions.")
+										.font(.footnote)
+										.padding(8)
+								}
 								CatItem("Renderer") {
 									SegmentPicker(selection: $settings.renderer, options: [
 										Choice("OpenGL", RendererType.opengl),
