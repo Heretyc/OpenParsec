@@ -12,7 +12,20 @@ final class StreamMetalView: MTKView {
 
 	override func didMoveToWindow() {
 		super.didMoveToWindow()
+		refreshFrameRate()
 		onRunChange?(!isPaused && window != nil)
+	}
+
+	override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+		super.traitCollectionDidChange(previousTraitCollection)
+		refreshFrameRate()
+	}
+
+	func refreshFrameRate() {
+		let maximum = max(window?.screen.maximumFramesPerSecond ?? 60, 1)
+		let requested = SettingsHandler.preferredFramesPerSecond
+		let rate = requested == 0 ? maximum : min(max(requested, 1), maximum)
+		if preferredFramesPerSecond != rate { preferredFramesPerSecond = rate }
 	}
 }
 
@@ -34,8 +47,7 @@ class ParsecMetalViewController: ParsecPlayground {
 		metalView.colorPixelFormat = .bgra8Unorm
 		metalView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 		metalView.autoResizeDrawable = false
-		let fps = SettingsHandler.preferredFramesPerSecond
-		metalView.preferredFramesPerSecond = fps == 0 ? UIScreen.main.maximumFramesPerSecond : fps
+		metalView.refreshFrameRate()
 		metalView.delegate = metalRenderer
 		let renderer = metalRenderer
 		metalView.onRunChange = { [weak metalView] run in
@@ -53,5 +65,10 @@ class ParsecMetalViewController: ParsecPlayground {
 	func updateSize(width: CGFloat, height: CGFloat) {
 		metalView.frame.size.width = width
 		metalView.frame.size.height = height
+		refreshFrameRate()
+	}
+
+	func refreshFrameRate() {
+		metalView?.refreshFrameRate()
 	}
 }

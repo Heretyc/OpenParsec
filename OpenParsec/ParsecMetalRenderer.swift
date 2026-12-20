@@ -32,7 +32,40 @@ extension ParsecFrame {
 	}
 }
 
+// Each renderer receives the session whose video and dimensions it owns.
+struct ParsecMetalSource {
+	let pollFrame: (UInt32, ParsecFrameCallback, UnsafeRawPointer) -> ParsecStatus
+	let setDimensions: (CGFloat, CGFloat, CGFloat) -> Void
+	let receivedFrame: (ParsecFrame, UnsafeRawPointer) -> Void
+	let publishStats: (Double, String) -> Void
+	let collectStats: () -> Bool
+	let reportError: (NSError) -> Void
+	var videoScaling: () -> VideoScaling = { .fit }
+
+	static var primary: ParsecMetalSource {
+		ParsecMetalSource(pollFrame: { CParsec.pollFrame(timeout: $0, callback: $1, opaque: $2) },
+			setDimensions: { CParsec.setFrame($0, $1, $2) },
+			receivedFrame: { frame, image in
+				DispatchQueue.main.async {
+					if let next = ParsecBackgroundManager.shared.onNextFrame {
+						ParsecBackgroundManager.shared.onNextFrame = nil
+						next()
+					}
+				}
+				if #available(iOS 15.0, *) { PictureInPictureManager.shared.feedFrame(frame, image) }
+			}, publishStats: { rate, line in
+				DispatchQueue.main.async {
+					CParsec.drawRate = rate
+					CParsec.renderStats = line
+				}
+			}, collectStats: { SettingsHandler.showRenderStats },
+			reportError: { error in appNote("[render] gpu error \(error.code)") },
+			videoScaling: { SettingsHandler.primaryVideoScaling })
+	}
+}
+
 class ParsecMetalRenderer: NSObject, MTKViewDelegate {
+	private let source: ParsecMetalSource
 	private let queue: MTLCommandQueue
 	private let pipeline: MTLRenderPipelineState
 	private let sampler: MTLSamplerState
@@ -74,10 +107,10 @@ class ParsecMetalRenderer: NSObject, MTKViewDelegate {
 	private var gpuCount = 0
 	private var shown: CFTimeInterval = 0
 	private var shownCount = 0
-	private var collectStats = SettingsHandler.showRenderStats
+	private var collectStats = false
 	private var gpuErrorSeen = false
 
-	init?(_ device: MTLDevice, _ updateImage: @escaping () -> Void) {
+	init?(_ device: MTLDevice, _ updateImage: @escaping () -> Void, source: ParsecMetalSource = .primary) {
 		guard let queue = device.makeCommandQueue() else { return nil }
 		let pipeline: MTLRenderPipelineState
 		do {
@@ -88,13 +121,15 @@ class ParsecMetalRenderer: NSObject, MTKViewDelegate {
 			desc.colorAttachments[0].pixelFormat = .bgra8Unorm
 			pipeline = try device.makeRenderPipelineState(descriptor: desc)
 		} catch {
-			os_log("%{public}@", log: sdkLog, type: .error, "metal: \(error)")
+			source.reportError(error as NSError)
 			return nil
 		}
 		let sd = MTLSamplerDescriptor()
 		sd.minFilter = .linear
 		sd.magFilter = .linear
 		guard let sampler = device.makeSamplerState(descriptor: sd) else { return nil }
+		self.source = source
+		self.collectStats = source.collectStats()
 		self.queue = queue
 		self.pipeline = pipeline
 		self.sampler = sampler
@@ -148,10 +183,10 @@ class ParsecMetalRenderer: NSObject, MTKViewDelegate {
 			inFlight.wait()
 			let pollStart = CACurrentMediaTime()
 			let uploadedBefore = uploading
-			let status = CParsec.pollFrame(timeout: timeout, callback: frameCallback, opaque: Unmanaged.passUnretained(self).toOpaque())
+			let status = source.pollFrame(timeout, frameCallback, Unmanaged.passUnretained(self).toOpaque())
 			waited += CACurrentMediaTime() - pollStart - (uploading - uploadedBefore)
 			polls += 1
-			let scaling = SettingsHandler.videoScaling
+			let scaling = source.videoScaling()
 			lock.lock()
 			let want = redraw || newFrame || scaling != drawnScaling
 			redraw = false
@@ -159,7 +194,7 @@ class ParsecMetalRenderer: NSObject, MTKViewDelegate {
 			if want {
 				drawnScaling = scaling
 				newFrame = false
-				present()
+				present(scaling: scaling)
 			} else {
 				inFlight.signal()
 			}
@@ -172,12 +207,6 @@ class ParsecMetalRenderer: NSObject, MTKViewDelegate {
 	}
 
 	fileprivate func upload(_ f: ParsecFrame, _ image: UnsafeRawPointer) {
-		DispatchQueue.main.async {
-			if let next = ParsecBackgroundManager.shared.onNextFrame {
-				ParsecBackgroundManager.shared.onNextFrame = nil
-				next()
-			}
-		}
 		let w = Int(f.width), h = Int(f.height), stride = Int(f.fullWidth), rows = Int(f.fullHeight)
 		guard f.isWholeNV12 else {
 			cannotDraw("format \(f.format.rawValue)")
@@ -202,9 +231,7 @@ class ParsecMetalRenderer: NSObject, MTKViewDelegate {
 		current = slot
 		newFrame = true
 		frameSize = CGSize(width: w, height: h)
-		if #available(iOS 15.0, *) {
-			PictureInPictureManager.shared.feedFrame(f, image)
-		}
+		source.receivedFrame(f, image)
 	}
 
 	private func cannotDraw(_ why: String) {
@@ -221,7 +248,7 @@ class ParsecMetalRenderer: NSObject, MTKViewDelegate {
 		return (y, c)
 	}
 
-	private func present() {
+	private func present(scaling: VideoScaling) {
 		lock.lock()
 		let layer = self.layer
 		lock.unlock()
@@ -243,7 +270,7 @@ class ParsecMetalRenderer: NSObject, MTKViewDelegate {
 			var w = d.width
 			var h = d.height
 			var crop = SIMD4<Float>(0, 0, 1, 1)
-			switch SettingsHandler.videoScaling {
+			switch scaling {
 			case .fit:
 				let s = min(d.width / frameSize.width, d.height / frameSize.height)
 				w = frameSize.width * s
@@ -294,7 +321,7 @@ class ParsecMetalRenderer: NSObject, MTKViewDelegate {
 			if firstError { self.gpuErrorSeen = true }
 			self.lock.unlock()
 			if firstError, let error = cb.error as NSError? {
-				appNote("[render] gpu error \(error.code): \(error.localizedDescription)")
+				self.source.reportError(error)
 			}
 		}
 		cb.commit()
@@ -318,10 +345,7 @@ class ParsecMetalRenderer: NSObject, MTKViewDelegate {
 			let line = collectStats ? statsLine(elapsed) : ""
 			lock.unlock()
 			let rate = Double(drawnFrames) / elapsed
-			DispatchQueue.main.async {
-				CParsec.drawRate = rate
-				CParsec.renderStats = line
-			}
+			source.publishStats(rate, line)
 		}
 		lock.lock()
 		ticks = 0
@@ -332,7 +356,7 @@ class ParsecMetalRenderer: NSObject, MTKViewDelegate {
 		lock.unlock()
 		drawnFrames = 0
 		lastRateSample = now
-		collectStats = SettingsHandler.showRenderStats
+		collectStats = source.collectStats()
 		arrivals = 0
 		arrivalGaps.removeAll()
 		waited = 0
@@ -352,13 +376,16 @@ class ParsecMetalRenderer: NSObject, MTKViewDelegate {
 	func draw(in view: MTKView) {
 		var changed = false
 		let sizeInPoints = view.bounds.size
+		guard sizeInPoints.width.isFinite, sizeInPoints.height.isFinite,
+			sizeInPoints.width > 0, sizeInPoints.height > 0,
+			view.contentScaleFactor.isFinite, view.contentScaleFactor > 0 else { return }
 		if sizeInPoints != lastSize || abs(view.contentScaleFactor - lastScale) > 0.01 {
-			CParsec.setFrame(sizeInPoints.width, sizeInPoints.height, view.contentScaleFactor)
+			source.setDimensions(sizeInPoints.width, sizeInPoints.height, view.contentScaleFactor)
 			lastSize = sizeInPoints
 			lastScale = view.contentScaleFactor
 			changed = true
 		}
-		let size = CGSize(width: (view.bounds.width * view.contentScaleFactor).rounded(), height: (view.bounds.height * view.contentScaleFactor).rounded())
+		let size = CGSize(width: max(1, (sizeInPoints.width * view.contentScaleFactor).rounded()), height: max(1, (sizeInPoints.height * view.contentScaleFactor).rounded()))
 		if view.drawableSize != size {
 			view.drawableSize = size
 			changed = true

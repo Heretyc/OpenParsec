@@ -3,8 +3,23 @@ import SwiftUI
 
 class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 	var window: UIWindow?
+	private var companionID: String?
+	private static weak var primary: SceneDelegate?
 
 	func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+		if Self.primary != nil, let windowScene = scene as? UIWindowScene {
+			let id = session.persistentIdentifier
+			companionID = id
+			let request = connectionOptions.userActivities.first { $0.activityType == DesktopWorkspace.newDesktop }
+			DesktopWorkspace.shared.attach(id, activity: request)
+			let window = UIWindow(windowScene: windowScene)
+			window.rootViewController = UIHostingController(rootView: DesktopWindow(id: id))
+			window.tintColor = UIColor(named: "AccentColor")
+			self.window = window
+			window.makeKeyAndVisible()
+			return
+		}
+		Self.primary = self
 		if connectionOptions.shortcutItem?.type == ParsecBackgroundManager.reconnectShortcut || connectionOptions.userActivities.contains(where: { $0.activityType == ParsecBackgroundManager.reconnectActivity }) {
 			ParsecBackgroundManager.shared.reconnectPending = true
 		}
@@ -17,12 +32,13 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 		    window.overrideUserInterfaceStyle = appScheme == .dark ? .dark : .light
 		    window.tintColor = UIColor(named: "AccentColor")
 		    self.window = window
+		    ParsecBackgroundManager.shared.sessionWindow = window
 		    window.makeKeyAndVisible()
 		}
 	}
 
 	func windowScene(_ windowScene: UIWindowScene, performActionFor shortcutItem: UIApplicationShortcutItem, completionHandler: @escaping (Bool) -> Void) {
-		guard shortcutItem.type == ParsecBackgroundManager.reconnectShortcut, !ParsecBackgroundManager.shared.hasActiveConnection, !ParsecBackgroundManager.shared.isMarkedForReconnect, let reconnect = ParsecBackgroundManager.shared.onShortcutReconnect else {
+		guard companionID == nil, shortcutItem.type == ParsecBackgroundManager.reconnectShortcut, !ParsecBackgroundManager.shared.hasActiveConnection, !ParsecBackgroundManager.shared.isMarkedForReconnect, let reconnect = ParsecBackgroundManager.shared.onShortcutReconnect else {
 			completionHandler(false)
 			return
 		}
@@ -31,11 +47,20 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 	}
 
 	func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
-		guard userActivity.activityType == ParsecBackgroundManager.reconnectActivity, !ParsecBackgroundManager.shared.hasActiveConnection, !ParsecBackgroundManager.shared.isMarkedForReconnect, let reconnect = ParsecBackgroundManager.shared.onShortcutReconnect else { return }
+		guard companionID == nil, userActivity.activityType == ParsecBackgroundManager.reconnectActivity, !ParsecBackgroundManager.shared.hasActiveConnection, !ParsecBackgroundManager.shared.isMarkedForReconnect, let reconnect = ParsecBackgroundManager.shared.onShortcutReconnect else { return }
 		reconnect()
 	}
 
 	func sceneDidDisconnect(_ scene: UIScene) {
+		if let id = companionID {
+			DesktopWorkspace.shared.detach(id)
+			window?.rootViewController = nil
+			return
+		}
+		Self.primary = nil
+		pendingUnpause?.cancel()
+		DesktopWorkspace.shared.primaryID = nil
+		DesktopWorkspace.shared.closeSplit()
 		if ParsecBackgroundManager.shared.hasActiveConnection {
 			CParsec.sendReleaseMessage()
 			CParsec.disconnect()
@@ -45,6 +70,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 	private var pendingUnpause: DispatchWorkItem?
 
 	func sceneDidBecomeActive(_ scene: UIScene) {
+		guard companionID == nil else { return }
 		if #available(iOS 15.0, *) {
 			PictureInPictureManager.shared.stopPiP()
 			if PictureInPictureManager.shared.stopFramePump() {
@@ -68,6 +94,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 	}
 
 	func sceneWillResignActive(_ scene: UIScene) {
+		guard companionID == nil else { return }
 		if ParsecBackgroundManager.shared.hasActiveConnection {
 			CParsec.sendReleaseMessage()
 		}
@@ -75,10 +102,12 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 	}
 
 	func sceneWillEnterForeground(_ scene: UIScene) {
+		guard companionID == nil else { return }
 		ParsecBackgroundManager.shared.sceneWillEnterForeground()
 	}
 
 	func sceneDidEnterBackground(_ scene: UIScene) {
+		guard companionID == nil else { return }
 		pendingUnpause?.cancel()
 		pendingUnpause = nil
 		var pipAttempted = false

@@ -36,6 +36,7 @@ final class ClipboardSync {
 		// Off by default because the host would otherwise overwrite the local clipboard.
 		guard SettingsHandler.clipboardSync else { return }
 		DispatchQueue.main.async {
+			guard DesktopWorkspace.shared.primaryInput else { return }
 			UIPasteboard.general.string = text
 			self.lastChangeCount = UIPasteboard.general.changeCount
 		}
@@ -44,7 +45,7 @@ final class ClipboardSync {
 	private func sendIfChanged() {
 		guard SettingsHandler.clipboardSync else { return }
 		let pasteboard = UIPasteboard.general
-		guard pasteboard.changeCount != lastChangeCount,
+		guard DesktopWorkspace.shared.primaryInput, pasteboard.changeCount != lastChangeCount,
 			UIApplication.shared.applicationState == .active,
 			CParsec.getStatus() == PARSEC_OK else { return }
 

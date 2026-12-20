@@ -1,14 +1,23 @@
 import Foundation
 import SwiftUI
+import UIKit
+import Darwin
+
+extension Notification.Name {
+	static let resolutionIntervalChanged = Notification.Name("OpenParsec.resolutionIntervalChanged")
+}
 
 final class SettingsStore: ObservableObject {
 	static let shared = SettingsStore()
 	private let defaults = UserDefaults.standard
+	private let resolutionIntervalLock = NSLock()
 
 	private init() {
 		defaults.register(defaults: [
 			"rendererChoice": RendererType.metal.rawValue,
 			"resolution": ParsecResolution.client.rawValue,
+			"resolutionInterval": 5,
+			"adaptiveFullscreen": true,
 			"bitrate": 0,
 			"decoder": DecoderPref.h264.rawValue,
 			"videoScaling": VideoScaling.fit.rawValue,
@@ -64,6 +73,68 @@ final class SettingsStore: ObservableObject {
 	var resolution: ParsecResolution {
 		get { ParsecResolution(rawValue: defaults.string(forKey: "resolution") ?? "") ?? .client }
 		set { store(newValue.rawValue, "resolution") }
+	}
+
+	var adaptiveFullscreen: Bool {
+		get { defaults.bool(forKey: "adaptiveFullscreen") }
+		set { store(newValue, "adaptiveFullscreen") }
+	}
+
+	var defaultResolutionInterval: Int {
+		get {
+			resolutionIntervalLock.lock()
+			defer { resolutionIntervalLock.unlock() }
+			return min(60, max(0, defaults.integer(forKey: "resolutionInterval")))
+		}
+		set {
+			let seconds = min(60, max(0, newValue))
+			resolutionIntervalLock.lock()
+			guard defaults.integer(forKey: "resolutionInterval") != seconds else {
+				resolutionIntervalLock.unlock()
+				return
+			}
+			defaults.set(seconds, forKey: "resolutionInterval")
+			resolutionIntervalLock.unlock()
+			publishResolutionIntervalChange()
+		}
+	}
+
+	func resolutionIntervalOverride(for hostID: String) -> Int? {
+		resolutionIntervalLock.lock()
+		defer { resolutionIntervalLock.unlock() }
+		guard let seconds = (defaults.dictionary(forKey: "resolutionIntervalOverrides") as? [String: Int])?[hostID] else { return nil }
+		return min(60, max(0, seconds))
+	}
+
+	func setResolutionIntervalOverride(_ seconds: Int?, for hostID: String) {
+		guard !hostID.isEmpty else { return }
+		let seconds = seconds.map { min(60, max(0, $0)) }
+		resolutionIntervalLock.lock()
+		var overrides = defaults.dictionary(forKey: "resolutionIntervalOverrides") as? [String: Int] ?? [:]
+		guard overrides[hostID] != seconds else {
+			resolutionIntervalLock.unlock()
+			return
+		}
+		overrides[hostID] = seconds
+		defaults.set(overrides, forKey: "resolutionIntervalOverrides")
+		resolutionIntervalLock.unlock()
+		publishResolutionIntervalChange()
+	}
+
+	func resolutionInterval(for hostID: String) -> TimeInterval {
+		resolutionIntervalLock.lock()
+		defer { resolutionIntervalLock.unlock() }
+		let overrides = defaults.dictionary(forKey: "resolutionIntervalOverrides") as? [String: Int] ?? [:]
+		let seconds = overrides[hostID] ?? defaults.integer(forKey: "resolutionInterval")
+		return TimeInterval(min(60, max(0, seconds)))
+	}
+
+	private func publishResolutionIntervalChange() {
+		let notify = { [self] in
+			objectWillChange.send()
+			NotificationCenter.default.post(name: .resolutionIntervalChanged, object: nil)
+		}
+		if Thread.isMainThread { notify() } else { DispatchQueue.main.async(execute: notify) }
 	}
 
 	var bitrate: Int {
@@ -232,9 +303,76 @@ final class SettingsStore: ObservableObject {
 	}
 }
 
+enum AdaptiveDisplay {
+	static let isDuo: Bool = {
+		#if targetEnvironment(simulator)
+		let model = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] ?? ""
+		#else
+		var system = utsname()
+		guard uname(&system) == 0 else { return false }
+		let model = withUnsafePointer(to: &system.machine) {
+			String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self))
+		}
+		#endif
+		return model == "iPhone19,4"
+	}()
+
+	static var enabled: Bool {
+		get { isDuo && SettingsStore.shared.adaptiveFullscreen }
+		set { SettingsStore.shared.adaptiveFullscreen = newValue }
+	}
+
+	static func innerPixels(_ window: UIWindow?) -> CGSize? {
+		guard isDuo, let scene = window?.windowScene,
+			  scene.session.role == .windowApplication else { return nil }
+		// Read the scene's physical display on every call. Split View changes the
+		// window size, while native bounds continue to identify the inner panel.
+		let native = scene.screen.nativeBounds.size
+		let landscape = CGSize(width: max(native.width, native.height), height: min(native.width, native.height))
+		guard landscape == CGSize(width: 2670, height: 1878) else { return nil }
+		return landscape
+	}
+
+	private static let fullscreenLock = NSLock()
+	private static let fullscreenKey = "adaptiveFullscreenHosts"
+
+	static func fullscreen(_ hostID: String) -> Bool {
+		fullscreenLock.lock()
+		defer { fullscreenLock.unlock() }
+		let preferences = UserDefaults.standard.dictionary(forKey: fullscreenKey) as? [String: Bool] ?? [:]
+		return preferences[hostID] ?? true
+	}
+
+	static func setFullscreen(_ value: Bool, _ hostID: String) {
+		guard !hostID.isEmpty else { return }
+		fullscreenLock.lock()
+		defer { fullscreenLock.unlock() }
+		var preferences = UserDefaults.standard.dictionary(forKey: fullscreenKey) as? [String: Bool] ?? [:]
+		preferences[hostID] = value
+		UserDefaults.standard.set(preferences, forKey: fullscreenKey)
+	}
+}
+
 struct SettingsHandler {
+	private static let primaryViewportLock = NSLock()
+	private static var primaryAdaptiveViewport = false
+
+	static func configurePrimaryViewport(adaptive: Bool) {
+		primaryViewportLock.lock()
+		primaryAdaptiveViewport = adaptive
+		primaryViewportLock.unlock()
+	}
+
+	static var primaryVideoScaling: VideoScaling {
+		primaryViewportLock.lock()
+		let adaptive = primaryAdaptiveViewport
+		primaryViewportLock.unlock()
+		return adaptive ? .fit : videoScaling
+	}
+
 	static var renderer: RendererType { get { SettingsStore.shared.renderer } set { SettingsStore.shared.renderer = newValue } }
 	static var resolution: ParsecResolution { get { SettingsStore.shared.resolution } set { SettingsStore.shared.resolution = newValue } }
+	static func resolutionInterval(for hostID: String) -> TimeInterval { SettingsStore.shared.resolutionInterval(for: hostID) }
 	static var bitrate: Int { get { SettingsStore.shared.bitrate } set { SettingsStore.shared.bitrate = newValue } }
 	static var decoder: DecoderPref { get { SettingsStore.shared.decoder } set { SettingsStore.shared.decoder = newValue } }
 	static var videoScaling: VideoScaling { get { SettingsStore.shared.videoScaling } set { SettingsStore.shared.videoScaling = newValue } }
@@ -255,7 +393,11 @@ struct SettingsHandler {
 	static var legacyGamepadInput: Bool { get { SettingsStore.shared.legacyGamepadInput } set { SettingsStore.shared.legacyGamepadInput = newValue } }
 	static var scrollSensitivity: Double { get { SettingsStore.shared.scrollSensitivity } set { SettingsStore.shared.scrollSensitivity = newValue } }
 	static var preferredFramesPerSecond: Int { get { SettingsStore.shared.preferredFramesPerSecond } set { SettingsStore.shared.preferredFramesPerSecond = newValue } }
-	static var frameRate: Int { preferredFramesPerSecond == 0 ? UIScreen.main.maximumFramesPerSecond : preferredFramesPerSecond }
+	static var frameRate: Int {
+		let requested = preferredFramesPerSecond
+		if requested != 0 { return requested }
+		return ParsecBackgroundManager.shared.sessionWindow?.screen.maximumFramesPerSecond ?? 60
+	}
 	static var showKeyboardButton: Bool { get { SettingsStore.shared.showKeyboardButton } set { SettingsStore.shared.showKeyboardButton = newValue } }
 	static var alwaysShowStatus: Bool { get { SettingsStore.shared.alwaysShowStatus } set { SettingsStore.shared.alwaysShowStatus = newValue } }
 	static var showRenderStats: Bool { get { SettingsStore.shared.showRenderStats } set { SettingsStore.shared.showRenderStats = newValue } }

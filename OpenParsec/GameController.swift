@@ -94,31 +94,33 @@ class GamepadController {
 		for mouse in GCMouse.mice() {
 			mice.insert(mouse)
 			mouse.mouseInput?.leftButton.pressedChangedHandler = {(_: GCControllerButtonInput, _: Float, pressed: Bool) in
-				guard ParsecBackgroundManager.shared.hasActiveConnection else { return }
+				guard DesktopWorkspace.shared.primaryInput else { return }
 				CParsec.sendMouseClickMessage(MOUSE_L, pressed)
 				}
 			mouse.mouseInput?.rightButton?.pressedChangedHandler = {(_: GCControllerButtonInput, _: Float, pressed: Bool) in
 				// pointer-lock toggles on the connect/disconnect view swap can synthesize a button edge
 				// with no real input — dont forward it unless a session is actually live
-				guard ParsecBackgroundManager.shared.hasActiveConnection else { return }
+				guard DesktopWorkspace.shared.primaryInput else { return }
 				CParsec.sendMouseClickMessage(MOUSE_R, pressed)
 				}
 			mouse.mouseInput?.middleButton?.pressedChangedHandler = {(_: GCControllerButtonInput, _: Float, pressed: Bool) in
-				guard ParsecBackgroundManager.shared.hasActiveConnection else { return }
+				guard DesktopWorkspace.shared.primaryInput else { return }
 				CParsec.sendMouseClickMessage(MOUSE_MIDDLE, pressed)
 				}
 			for (index, button) in (mouse.mouseInput?.auxiliaryButtons ?? []).prefix(2).enumerated() {
 				let target = index == 0 ? MOUSE_X1 : MOUSE_X2
 				button.pressedChangedHandler = {(_: GCControllerButtonInput, _: Float, pressed: Bool) in
-					guard ParsecBackgroundManager.shared.hasActiveConnection else { return }
+					guard DesktopWorkspace.shared.primaryInput else { return }
 					CParsec.sendMouseClickMessage(target, pressed)
 				}
 			}
 			mouse.mouseInput?.mouseMovedHandler={(_: GCMouseInput, v: Float, v2: Float) in
+				guard DesktopWorkspace.shared.primaryInput else { return }
 				CParsec.sendMouseDelta(Int32(v/1.25 * Float(SettingsHandler.mouseSensitivity)), Int32(-v2/1.25 * Float(SettingsHandler.mouseSensitivity)))
 				}
 			var accumulatedScrollX: Float = 0
 			mouse.mouseInput?.scroll.yAxis.valueChangedHandler = {(_: GCControllerAxisInput, value: Float) in
+				guard DesktopWorkspace.shared.primaryInput else { return }
 				accumulatedScrollX += SettingsHandler.reverseScrollDirection ? -value : value
 				let wheelX = Int32(accumulatedScrollX)
 				accumulatedScrollX -= Float(wheelX)
@@ -128,6 +130,7 @@ class GamepadController {
 			}
 			var accumulatedScrollY: Float = 0
 			mouse.mouseInput?.scroll.xAxis.valueChangedHandler = {(_: GCControllerAxisInput, value: Float) in
+				guard DesktopWorkspace.shared.primaryInput else { return }
 				accumulatedScrollY += SettingsHandler.reverseScrollDirection ? -value : value
 				let wheelY = Int32(accumulatedScrollY)
 				accumulatedScrollY -= Float(wheelY)
@@ -170,7 +173,7 @@ class GamepadController {
 	}
 
     func buttonChangedHandler(_ button: ParsecGamepadButton, _ pressed: Bool) {
-		guard SettingsHandler.legacyGamepadInput else { return }
+		guard DesktopWorkspace.shared.primaryInput, SettingsHandler.legacyGamepadInput else { return }
         CParsec.sendGameControllerButtonMessage(controllerId: 1, button, pressed: pressed)
     }
 
@@ -179,7 +182,7 @@ class GamepadController {
     // }
 
     func triggerChangedHandler(_ button: ParsecGamepadAxis, _ value: Float, _ pressed: Bool) {
-		guard SettingsHandler.legacyGamepadInput else { return }
+		guard DesktopWorkspace.shared.primaryInput, SettingsHandler.legacyGamepadInput else { return }
         CParsec.sendGameControllerAxisMessage(controllerId: 1, button, ButtonFloatToParsecInt(value))
     }
 
@@ -230,6 +233,10 @@ class GamepadController {
 	}
 
 	func sendState(_ gamepad: GCExtendedGamepad) {
+		guard DesktopWorkspace.shared.primaryInput else {
+			lastState = nil
+			return
+		}
 		guard !SettingsHandler.legacyGamepadInput else { return }
 		let state = Self.snapshot(of: gamepad)
 		guard state != lastState else { return }
@@ -247,6 +254,7 @@ class GamepadController {
 	}
 
     func thumbLstickChangedHandler(_ xvalue: Float, _ yvalue: Float) {
+		guard DesktopWorkspace.shared.primaryInput else { return }
 		noteStick(xvalue, yvalue)
 		guard SettingsHandler.legacyGamepadInput else { return }
         CParsec.sendGameControllerAxisMessage(controllerId: 1, GAMEPAD_AXIS_LX, ButtonFloatToParsecInt(xvalue))
@@ -255,6 +263,7 @@ class GamepadController {
     }
 
 	func thumbRstickChangedHandler(_ xvalue: Float, _ yvalue: Float) {
+		guard DesktopWorkspace.shared.primaryInput else { return }
 		noteStick(xvalue, yvalue)
 		guard SettingsHandler.legacyGamepadInput else { return }
         CParsec.sendGameControllerAxisMessage(controllerId: 1, GAMEPAD_AXIS_RX, ButtonFloatToParsecInt(xvalue))

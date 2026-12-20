@@ -36,7 +36,7 @@ class CursorPositionHelper {
 		let yc = CParsec.clientHeight
 		var sx = xc / xh
 		var sy = yc / yh
-		switch SettingsHandler.videoScaling {
+		switch SettingsHandler.primaryVideoScaling {
 		case .fit:
 			sx = min(sx, sy)
 			sy = sx

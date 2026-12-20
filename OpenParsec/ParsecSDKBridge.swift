@@ -169,6 +169,11 @@ class ParsecSDKBridge: ParsecService {
 		}
 	}
 	var didSetResolution = false
+	var needsInitialPreferences = false
+	static let videoReady = Notification.Name("OpenParsecVideoReady")
+	let resolutionStatus = ResolutionStatus()
+	var resolutionGate = ResolutionGate()
+	private(set) var resolutionHost = ""
 	private var didReleaseOnConnect = false
 	private var capsLock = false
 
@@ -190,7 +195,12 @@ class ParsecSDKBridge: ParsecService {
 				ConnectionLog.shared.add("sdk \(line)")
 				if line.contains("signal_") && line.contains("] = -") {
 					let at = Date()
-					DispatchQueue.main.async { CParsec.setupError = (line, at) }
+					DispatchQueue.main.async {
+						// SDK logs carry no client identifier. Only attribute errors in a single session.
+						let workspace = DesktopWorkspace.shared
+						guard workspace.split == nil, workspace.windows.isEmpty else { return }
+						CParsec.setupError = (line, at)
+					}
 				}
 			}, nil)
 
@@ -232,14 +242,16 @@ class ParsecSDKBridge: ParsecService {
 
 		var parsecClientCfg = ParsecClientConfig()
 		parsecClientCfg.video.0.decoderIndex = 1
-        // Use saved resolution from SettingsHandler
-		parsecClientCfg.video.0.resolutionX = Int32(SettingsHandler.resolution.width)
-		parsecClientCfg.video.0.resolutionY = Int32(SettingsHandler.resolution.height)
+		// The hosts screen can have a different size from the streaming pane.
+		resolutionHost = peerID
+		let initial = SettingsHandler.resolution == .client ? ParsecResolution.host : SettingsHandler.resolution
+		parsecClientCfg.video.0.resolutionX = Int32(initial.width)
+		parsecClientCfg.video.0.resolutionY = Int32(initial.height)
 		parsecClientCfg.video.0.decoderH265 = SettingsHandler.decoder == .h265
 
 		parsecClientCfg.video.1.decoderIndex = 1
-		parsecClientCfg.video.1.resolutionX = Int32(SettingsHandler.resolution.width)
-		parsecClientCfg.video.1.resolutionY = Int32(SettingsHandler.resolution.height)
+		parsecClientCfg.video.1.resolutionX = Int32(initial.width)
+		parsecClientCfg.video.1.resolutionY = Int32(initial.height)
 		parsecClientCfg.video.1.decoderH265 = SettingsHandler.decoder == .h265
 
 		parsecClientCfg.mediaContainer = 0
@@ -427,8 +439,14 @@ class ParsecSDKBridge: ParsecService {
 				let decoder = JSONDecoder()
 				let config = try decoder.decode(ParsecUserDataVideoConfig.self, from: Data(bytesNoCopy: pointer!, count: strlen(pointer!), deallocator: .none))
 				let videoConfig = config.video.first
+				let generation = pollGeneration
 				DispatchQueue.main.async {
+					guard (CParsec.parsecImpl as? ParsecSDKBridge) === self,
+						self.pollGeneration == generation else { return }
 					if let cfg = videoConfig {
+						if cfg.resolutionX > 0 && cfg.resolutionY > 0 {
+							self.resolutionStatus.reported = CGSize(width: cfg.resolutionX, height: cfg.resolutionY)
+						}
 						DataManager.model.resolutionX = cfg.resolutionX
 						DataManager.model.resolutionY = cfg.resolutionY
 						DataManager.model.bitrate = cfg.encoderMaxBitrate
@@ -440,13 +458,18 @@ class ParsecSDKBridge: ParsecService {
 						if DataManager.model.hostDefaultBitrate == 0 {
 							DataManager.model.hostDefaultBitrate = DataManager.model.bitrate
 						}
-						DataManager.model.resolutionX = SettingsHandler.resolution.width
-						DataManager.model.resolutionY = SettingsHandler.resolution.height
 						DataManager.model.constantFps = SettingsHandler.constantFps
 						if SettingsHandler.bitrate > 0 {
 							DataManager.model.bitrate = SettingsHandler.bitrate
 						}
-						self.updateHostVideoConfig()
+						if SettingsHandler.resolution == .client {
+							self.needsInitialPreferences = true
+							NotificationCenter.default.post(name: Self.videoReady, object: self)
+						} else {
+							DataManager.model.resolutionX = SettingsHandler.resolution.width
+							DataManager.model.resolutionY = SettingsHandler.resolution.height
+							self.updateHostVideoConfig()
+						}
 					}
 				}
 
@@ -586,14 +609,14 @@ class ParsecSDKBridge: ParsecService {
 	}
 
 	private func toFitted(_ x: Float, _ y: Float) -> (x: Float, y: Float) {
-		guard SettingsHandler.videoScaling != .fit, hostWidth > 0, hostHeight > 0 else { return (x, y) }
+		guard SettingsHandler.primaryVideoScaling != .fit, hostWidth > 0, hostHeight > 0 else { return (x, y) }
 		let p = CursorPositionHelper.picture()
 		let fit = min(clientWidth / hostWidth, clientHeight / hostHeight)
 		return ((x - p.x) / p.sx * fit + (clientWidth - hostWidth * fit) / 2, (y - p.y) / p.sy * fit + (clientHeight - hostHeight * fit) / 2)
 	}
 
 	private func fromFitted(_ x: Float, _ y: Float) -> (x: Float, y: Float) {
-		guard SettingsHandler.videoScaling != .fit, hostWidth > 0, hostHeight > 0 else { return (x, y) }
+		guard SettingsHandler.primaryVideoScaling != .fit, hostWidth > 0, hostHeight > 0 else { return (x, y) }
 		let p = CursorPositionHelper.picture()
 		let fit = min(clientWidth / hostWidth, clientHeight / hostHeight)
 		return ((x - (clientWidth - hostWidth * fit) / 2) / fit * p.sx + p.x, (y - (clientHeight - hostHeight * fit) / 2) / fit * p.sy + p.y)
@@ -816,6 +839,7 @@ class ParsecSDKBridge: ParsecService {
 	}
 
 	func updateHostVideoConfig() {
+		needsInitialPreferences = false
 		var videoConfig = ParsecUserDataVideoConfig()
 		videoConfig.video[0].resolutionX = DataManager.model.resolutionX
 		videoConfig.video[0].resolutionY = DataManager.model.resolutionY
@@ -825,6 +849,6 @@ class ParsecSDKBridge: ParsecService {
 		videoConfig.video[0].output = DataManager.model.output
 		let encoder = JSONEncoder()
 		let data = try! encoder.encode(videoConfig)
-		CParsec.sendUserData(type: .setVideoConfig, message: data)
+		sendUserData(type: .setVideoConfig, message: data)
 	}
 }

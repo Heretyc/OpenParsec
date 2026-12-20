@@ -50,12 +50,14 @@ struct ParsecStatusBar: View {
 						.frame(minWidth: 200, maxWidth: .infinity, maxHeight: 20)
 						.font(.system(size: 10))
 				}
+				if let controller = parsecViewController {
+					ResolutionMismatchStats(status: controller.resolutionStatus)
+				}
 			}
 			.background(Rectangle().fill(Color("BackgroundPrompt").opacity(0.75)))
 			.foregroundColor(Color("Foreground"))
 			.frame(maxHeight: .infinity, alignment: .top)
 			.zIndex(1)
-			.edgesIgnoringSafeArea(.all)
 
 		}
 		EmptyView()
@@ -106,6 +108,11 @@ struct ParsecStatusBar: View {
 
 		var pcs = ParsecClientStatus()
 		var status = CParsec.getStatusEx(&pcs)
+		if status == PARSEC_OK, pcs.decoder.0.width > 0, pcs.decoder.0.height > 0,
+		   let state = parsecViewController?.resolutionStatus {
+			let decoded = CGSize(width: Int(pcs.decoder.0.width), height: Int(pcs.decoder.0.height))
+			if state.reported != decoded { state.reported = decoded }
+		}
 
 		var pipActive = false
 		if #available(iOS 15.0, *) {
@@ -255,7 +262,10 @@ struct ParsecStatusBar: View {
 				ParsecView.getHostUserData()
 				// SDK forgets stream dims on reconnect, re-send them so the frame fills not corners
 				if let vc = parsecViewController {
-					CParsec.setFrame(vc.view.bounds.width, vc.view.bounds.height, UIScreen.main.scale)
+					let viewport = vc.streamViewportFrame(in: vc.view.bounds)
+					if StreamViewport.pixelSize(viewport.size, scale: vc.displayScale) != nil {
+						CParsec.setFrame(viewport.width, viewport.height, vc.displayScale)
+					}
 				}
 			}
 			if CParsec.runningRenderer != .metal || CACurrentMediaTime() - liveSince! > 6 {
@@ -271,6 +281,95 @@ struct ParsecStatusBar: View {
 	}
 
 
+}
+
+struct ResolutionCountdownProgress: View {
+	@ObservedObject var status: ResolutionStatus
+	let width: CGFloat
+
+	var body: some View {
+		if let countdown = status.countdown {
+			TimelineView(.periodic(from: Date(), by: 0.1)) { _ in
+				let duration = max(0.001, countdown.end - countdown.start)
+				let remaining = max(0, min(duration, countdown.end - ProcessInfo.processInfo.systemUptime))
+				ProgressView(value: remaining, total: duration)
+					.progressViewStyle(.linear)
+					.frame(width: width)
+					.accessibilityLabel("Resolution change")
+					.accessibilityValue("\(Int(ceil(remaining))) seconds remaining")
+			}
+			.allowsHitTesting(false)
+		}
+	}
+}
+
+struct ResolutionStatusToolbar: View {
+	@ObservedObject var status: ResolutionStatus
+	let visible: Bool
+
+	var body: some View {
+		if visible && status.countdown != nil {
+			NavigationView {
+				Color.clear
+					.background(ResolutionToolbarBackground())
+					.navigationBarHidden(true)
+					.toolbar {
+						ToolbarItem(placement: .status) {
+							ResolutionCountdownProgress(status: status, width: 120)
+						}
+					}
+			}
+			.navigationViewStyle(.stack)
+			.allowsHitTesting(false)
+		}
+	}
+}
+
+private struct ResolutionToolbarBackground: UIViewControllerRepresentable {
+	func makeUIViewController(context: Context) -> Controller { Controller() }
+	func updateUIViewController(_ controller: Controller, context: Context) {}
+
+	final class Controller: UIViewController {
+		override func loadView() {
+			view = UIView()
+			view.backgroundColor = .clear
+			view.isUserInteractionEnabled = false
+		}
+
+		override func viewWillLayoutSubviews() {
+			super.viewWillLayoutSubviews()
+			guard let navigation = navigationController else { return }
+			navigation.view.backgroundColor = .clear
+			var ancestor = parent
+			while let controller = ancestor, controller !== navigation {
+				controller.view.backgroundColor = .clear
+				ancestor = controller.parent
+			}
+		}
+	}
+}
+
+struct ResolutionMismatchStats: View {
+	@ObservedObject var status: ResolutionStatus
+	@ObservedObject private var settings = SettingsStore.shared
+
+	var body: some View {
+		if settings.showRenderStats,
+		   let requested = status.requested, let reported = status.reported,
+		   requested != reported {
+			Text("Requested \(size(requested)), host \(size(reported))")
+				.font(.system(size: 10))
+				.foregroundColor(Color("Foreground"))
+				.multilineTextAlignment(.center)
+				.frame(maxWidth: .infinity)
+				.background(Color("BackgroundPrompt").opacity(0.75))
+				.allowsHitTesting(false)
+		}
+	}
+
+	private func size(_ value: CGSize) -> String {
+		String(format: "%.0fx%.0f", value.width, value.height)
+	}
 }
 
 // CRITICAL: This class exists to PERSIST the ParsecViewController instance across SwiftUI view updates.
@@ -292,6 +391,8 @@ struct MenuRowsHeightKey: PreferenceKey {
 }
 
 struct ParsecView: View {
+	@ObservedObject private var workspace = DesktopWorkspace.shared
+	@State private var addingDesktop = false
 	var controller: ContentView?
 
 	@State var showDCAlert: Bool = false
@@ -312,6 +413,9 @@ struct ParsecView: View {
 	@State var showKeyboard: Bool = false
 	@State var zoomEnabled: Bool = false
 	@Environment(\.verticalSizeClass) var verticalSizeClass
+	@State private var overlayViewport: CGRect = .zero
+	@State private var overlayBounds: CGRect = .zero
+	@State private var overlaySafeArea: UIEdgeInsets = .zero
 
 	@State var muted: Bool = false
 	@State var preferH265: Bool = true
@@ -362,10 +466,12 @@ struct ParsecView: View {
 		ZStack {
 
 			UIViewControllerWrapper(self.parsecViewController)
+				.edgesIgnoringSafeArea(.all)
 				.zIndex(1)
 				.prefersPersistentSystemOverlaysHidden()
 
 			ParsecStatusBar(showMenu: $showMenu, showDCAlert: $showDCAlert, DCAlertText: $DCAlertText, parsecViewController: parsecViewController, isReconnecting: $isReconnecting, connectionLost: $connectionLost, waitingForNetwork: $waitingForNetwork, waitingForStream: $waitingForStream, onSilentDisconnect: { disconnect() })
+				.padding(streamOverlayInsets)
 
 			if isReconnecting || connectionLost || waitingForNetwork {
 				VStack(spacing: 12) {
@@ -407,6 +513,7 @@ struct ParsecView: View {
 					}
 				}
 				.frame(maxWidth: .infinity, maxHeight: .infinity)
+				.padding(streamOverlayInsets)
 				.background(Color.black.opacity(0.6))
 				.transition(.asymmetric(insertion: .identity, removal: .opacity))
 				.zIndex(10)
@@ -419,6 +526,9 @@ struct ParsecView: View {
 					.padding(.vertical, 10)
 					.background(Color("BackgroundPrompt").opacity(0.85))
 					.cornerRadius(8)
+					.frame(maxWidth: .infinity, maxHeight: .infinity)
+					.padding(streamOverlayInsets)
+					.allowsHitTesting(false)
 					.zIndex(3)
 			}
 
@@ -432,6 +542,7 @@ struct ParsecView: View {
 					.cornerRadius(8)
 					.padding(.top, showKeyboard ? 100 : 0)
 					.frame(maxHeight: .infinity, alignment: showKeyboard ? .top : .center)
+					.padding(streamOverlayInsets)
 					.allowsHitTesting(false)
 					.zIndex(3)
 			}
@@ -457,7 +568,9 @@ struct ParsecView: View {
 									.opacity(showMenu ? 1 : 0.25)
 							}
 							.padding()
-							.edgesIgnoringSafeArea(.all)
+							if !showMenu {
+								ResolutionCountdownProgress(status: parsecViewController.resolutionStatus, width: 44)
+							}
 							Spacer()
 						}
 					}
@@ -474,7 +587,6 @@ struct ParsecView: View {
 									.cornerRadius(8)
 							}
 							.padding(.leading)
-							.edgesIgnoringSafeArea(.all)
 							Spacer()
 						}
 					}
@@ -490,11 +602,10 @@ struct ParsecView: View {
 							}
 							.accessibilityLabel("Toggle Korean input on Windows")
 							.padding(.leading)
-							.edgesIgnoringSafeArea(.all)
 							Spacer()
 						}
 					}
-					if showMenu && verticalSizeClass != .compact {
+					if showMenu && !usesHorizontalMenu {
 						HStack {
 							menuPanel
 							Spacer()
@@ -503,15 +614,21 @@ struct ParsecView: View {
 					}
 					Spacer()
 				}
-				.fixedSize(horizontal: showMenu && verticalSizeClass == .compact, vertical: false)
-				if showMenu && verticalSizeClass == .compact {
+				.fixedSize(horizontal: showMenu && usesHorizontalMenu, vertical: false)
+				if showMenu && usesHorizontalMenu {
 					menuPanel
 						.padding(.top)
 					Spacer()
 				}
 			}
+			.padding(streamOverlayInsets)
+			.overlay {
+				ResolutionStatusToolbar(status: parsecViewController.resolutionStatus, visible: showMenu && !hideOverlay)
+					.padding(streamOverlayInsets)
+			}
 			.zIndex(2)
 		}
+		.ignoresSafeArea(.keyboard)
 		.statusBarHidden(SettingsHandler.hideStatusBar)
 		.alert(isPresented: $showDCAlert) {
 			Alert(title: Text(DCAlertText),
@@ -543,7 +660,17 @@ struct ParsecView: View {
 				if muted { CParsec.pause(video: false, audio: true) }
 			}
 		}
-		.onAppear(perform: post)
+		.onAppear {
+			workspace.primaryController = parsecViewController
+			post()
+			parsecViewController.setWorkspaceFocus(workspace.focus == nil)
+		}
+		.onChange(of: workspace.focus) { focus in
+			parsecViewController.setWorkspaceFocus(focus == nil && !addingDesktop)
+		}
+		.sheet(isPresented: $addingDesktop, onDismiss: {
+			parsecViewController.setWorkspaceFocus(workspace.focus == nil)
+		}) { DesktopChooser() }
 		.onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("ParsecBackgroundDisconnect"))) { _ in
 			if #available(iOS 15.0, *) {
 				if PictureInPictureManager.shared.isPiPActive {
@@ -552,15 +679,36 @@ struct ParsecView: View {
 			}
 			disconnect(isBackgroundDisconnect: true)
 		}
-		.edgesIgnoringSafeArea(.all)
 		.overlay(SettingsView(visible: $showSettings))
 
+	}
+
+	private var usesHorizontalMenu: Bool {
+		verticalSizeClass == .compact || (!overlayViewport.isEmpty && overlayViewport.height < 400 && overlayViewport.width > overlayViewport.height)
+	}
+
+	private var streamOverlayInsets: EdgeInsets {
+		guard !overlayViewport.isEmpty, !overlayBounds.isEmpty else { return EdgeInsets() }
+		return EdgeInsets(
+			top: max(0, overlayViewport.minY - overlaySafeArea.top),
+			leading: max(0, overlayViewport.minX - overlaySafeArea.left),
+			bottom: max(0, overlayBounds.maxY - overlayViewport.maxY - overlaySafeArea.bottom),
+			trailing: max(0, overlayBounds.maxX - overlayViewport.maxX - overlaySafeArea.right)
+		)
 	}
 
 	var menuPanel: some View {
 		VStack(spacing: 3) {
 			ScrollView {
 				VStack(spacing: 3) {
+					Button {
+						showMenu = false
+						parsecViewController.setWorkspaceFocus(false)
+						addingDesktop = true
+					} label: {
+						Label("Add Desktop", systemImage: "plus.rectangle.on.rectangle")
+							.frame(maxWidth: .infinity, minHeight: 44)
+					}
 					Button(action: disableOverlay) {
 						Text("Hide Buttons")
 							.padding(8)
@@ -642,11 +790,30 @@ struct ParsecView: View {
 							.frame(maxWidth: .infinity)
 							.multilineTextAlignment(.center)
 					}
-					Button(action: toggleZoom) {
-						Text("Pinch to Zoom: \(zoomEnabled ? "ON" : "OFF")")
-							.padding(8)
-							.frame(maxWidth: .infinity)
-							.multilineTextAlignment(.center)
+					if parsecViewController.adaptive {
+						Button {
+							parsecViewController.setFullscreen(!parsecViewController.fullscreen)
+							showMenu = false
+						} label: {
+							Label("Fullscreen", systemImage: parsecViewController.fullscreen ? "checkmark.square" : "square")
+								.frame(maxWidth: .infinity, minHeight: 44)
+						}
+						.accessibilityValue(parsecViewController.fullscreen ? "On" : "Off")
+					} else {
+						Button {
+							parsecViewController.setDesktopFill((parsecViewController.scrollView?.zoomScale ?? 1) <= 1.01)
+							showMenu = false
+						} label: {
+							Label((parsecViewController.scrollView?.zoomScale ?? 1) > 1.01 ? "Fit Desktop" : "Fill Display",
+								systemImage: "arrow.up.left.and.arrow.down.right")
+								.frame(maxWidth: .infinity, minHeight: 44)
+						}
+						Button(action: toggleZoom) {
+							Text("Pinch to Zoom: \(zoomEnabled ? "ON" : "OFF")")
+								.padding(8)
+								.frame(maxWidth: .infinity)
+								.multilineTextAlignment(.center)
+						}
 					}
 					Button(action: toggleTouchMode) {
 						Text("Touch Mode: \(settingsStore.cursorMode == .direct ? "Direct" : "Touchpad")")
@@ -682,7 +849,7 @@ struct ParsecView: View {
 		}
 		.background(Rectangle().fill(Color("BackgroundPrompt")))
 		.foregroundColor(Color("Foreground"))
-		.frame(maxWidth: menuWidth)
+		.frame(maxWidth: min(menuWidth, max(1, (overlayViewport.isEmpty ? parsecViewController.view.bounds.width : overlayViewport.width) - 32)))
 		.cornerRadius(8)
 		.padding(.horizontal)
 		// .edgesIgnoringSafeArea(.all)
@@ -758,9 +925,27 @@ struct ParsecView: View {
 
 		DataManager.model.constantFps = SettingsHandler.constantFps
 
-		let screenSize: CGSize = self.parsecViewController.view.frame.size
-		let scaleFactor = UIScreen.main.nativeScale
-		ParsecResolution.updateClientResolution(width: Int(screenSize.width * scaleFactor), height: Int(screenSize.height * scaleFactor))
+		let viewport = parsecViewController.streamViewportFrame(in: parsecViewController.view.bounds)
+		if let pixels = parsecViewController.clientPixels(for: viewport.size, scale: parsecViewController.displayScale) {
+			ParsecResolution.updateClientResolution(width: Int(pixels.width), height: Int(pixels.height))
+		}
+		let viewportBinding = $overlayViewport
+		let boundsBinding = $overlayBounds
+		let safeAreaBinding = $overlaySafeArea
+		let streamController = parsecViewController
+		parsecViewController.onStreamViewportChanged = { [weak streamController] frame in
+			guard let streamController = streamController else { return }
+			let bounds = streamController.view.bounds
+			let safeArea = streamController.view.safeAreaInsets
+			DispatchQueue.main.async {
+				viewportBinding.wrappedValue = frame
+				boundsBinding.wrappedValue = bounds
+				safeAreaBinding.wrappedValue = safeArea
+			}
+		}
+		overlayViewport = viewport
+		overlayBounds = parsecViewController.view.bounds
+		overlaySafeArea = parsecViewController.view.safeAreaInsets
 
 		ParsecView.getHostUserData()
 
@@ -802,7 +987,7 @@ struct ParsecView: View {
 			}
 		}
 
-		parsecViewController.setKeyboardVisible(showKeyboard)
+		showKeyboard = parsecViewController.keyboardVisible
 	}
 
 	func openSettings() {
@@ -831,8 +1016,7 @@ struct ParsecView: View {
 
 		var hostConfigChanged = false
 		if SettingsHandler.resolution != resolutionAtOpen {
-			DataManager.model.resolutionX = SettingsHandler.resolution.width
-			DataManager.model.resolutionY = SettingsHandler.resolution.height
+			parsecViewController.manualResolution(SettingsHandler.resolution)
 			hostConfigChanged = true
 		}
 		if SettingsHandler.constantFps != DataManager.model.constantFps {
@@ -925,6 +1109,7 @@ struct ParsecView: View {
 	}*/
 
 	func disconnect(isBackgroundDisconnect: Bool = false) {
+		workspace.primaryID = nil
 		appNote("[stream] disconnect\(isBackgroundDisconnect ? " in the background" : "")")
 		if !isBackgroundDisconnect {
 			ParsecBackgroundManager.shared.endSession()
@@ -959,8 +1144,7 @@ struct ParsecView: View {
 	func changeResolution(res: ParsecResolution) {
         SettingsHandler.resolution = res
 		DispatchQueue.main.async {
-			DataManager.model.resolutionX = res.width
-			DataManager.model.resolutionY = res.height
+			parsecViewController.manualResolution(res)
 			CParsec.updateHostVideoConfig()
 		}
 	}

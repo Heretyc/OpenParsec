@@ -44,6 +44,7 @@ class ParsecBackgroundManager {
 	var onNextFrame: (() -> Void)?
 	var onRendererFallback: (() -> Void)?
 	weak var glkViewController: RenderLoop?
+	weak var sessionWindow: UIWindow?
 
 	var onShouldReconnect: ((String) -> Void)?
 	var onShortcutReconnect: (() -> Void)?
