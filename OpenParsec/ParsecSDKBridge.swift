@@ -163,6 +163,7 @@ class ParsecSDKBridge: ParsecService {
 		}
 	}
 	var didSetResolution = false
+	var needsInitialPreferences = false
 	static let videoReady = Notification.Name("OpenParsecVideoReady")
 	let resolutionStatus = ResolutionStatus()
 	var resolutionGate = ResolutionGate()
@@ -456,6 +457,7 @@ class ParsecSDKBridge: ParsecService {
 							DataManager.model.bitrate = SettingsHandler.bitrate
 						}
 						if SettingsHandler.resolution == .client {
+							self.needsInitialPreferences = true
 							NotificationCenter.default.post(name: Self.videoReady, object: self)
 						} else {
 							DataManager.model.resolutionX = SettingsHandler.resolution.width
@@ -797,6 +799,7 @@ class ParsecSDKBridge: ParsecService {
 	}
 
 	func updateHostVideoConfig() {
+		needsInitialPreferences = false
 		var videoConfig = ParsecUserDataVideoConfig()
 		videoConfig.video[0].resolutionX = DataManager.model.resolutionX
 		videoConfig.video[0].resolutionY = DataManager.model.resolutionY

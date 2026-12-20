@@ -14,6 +14,12 @@ protocol ParsecPlayground {
 }
 
 class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchInputDelegate {
+	let adaptive = AdaptiveDisplay.enabled
+	private let fullscreenHostID: String
+	private(set) var fullscreen: Bool
+	private var relativeDesktopZoom: CGFloat = 1
+	private var desktopBaseZoom: CGFloat = 1
+	private var decodedDesktopSize: CGSize = .zero
 	var glkView: ParsecPlayground!
 	var gamePadController: GamepadController!
 	var touchController: TouchController!
@@ -175,6 +181,9 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 	}
 
 	init() {
+		let hostID = DesktopWorkspace.shared.primaryID ?? ""
+		fullscreenHostID = hostID
+		fullscreen = AdaptiveDisplay.fullscreen(hostID)
 		super.init(nibName: nil, bundle: nil)
 
 		let update: () -> Void = { [weak self] in self?.updateImage() }
@@ -224,6 +233,10 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 	}
 
 	func updateImage() {
+		if adaptive {
+			let decoded = CGSize(width: CGFloat(CParsec.hostWidth), height: CGFloat(CParsec.hostHeight))
+			if decoded != decodedDesktopSize { applyAdaptiveDesktopZoom() }
+		}
 		updateRenderScale()
         // Optimization: Snap current valus
         let currentMouseX = CParsec.mouseInfo.mouseX
@@ -259,7 +272,7 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 					&& abs(cursorContentPos.y - CGFloat(currentMouseY)) < 1
 				cursorContentPos = CGPoint(x: CGFloat(currentMouseX), y: CGFloat(currentMouseY))
 				positionCursorOverlay()
-				if scrollView.zoomScale > 1.0 {
+				if scrollView.zoomScale > 1.0 || (adaptive && fullscreen) {
 					if !fingerSet {
 						centerViewportOnCursorPos()
 						positionCursorOverlay()
@@ -310,6 +323,7 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		scrollView.pinchGestureRecognizer?.isEnabled = false
 		scrollView.isScrollEnabled = false
 		scrollView.bouncesZoom = false
+		if adaptive { scrollView.contentInsetAdjustmentBehavior = .never }
 		view.addSubview(scrollView)
 		if #available(iOS 18.0, *) {
 			let gamepadEvents = GCEventInteraction()
@@ -519,6 +533,7 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		lastDisplayScale = scale
 		flushAllTouches()
 		resetKeyState()
+		if adaptive { scrollView.minimumZoomScale = 1 }
 		scrollView.setZoomScale(1, animated: false)
 		scrollView.contentInset = .zero
 		scrollView.contentOffset = .zero
@@ -534,7 +549,12 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		updateRenderScale()
 		applyFrameRate()
 		CParsec.setFrame(frame.width, frame.height, scale)
-		cursorContentPos = clampToContent(cursorContentPos)
+		if adaptive {
+			cursorContentPos = clampToContent(CGPoint(x: CGFloat(CParsec.mouseInfo.mouseX), y: CGFloat(CParsec.mouseInfo.mouseY)))
+			applyAdaptiveDesktopZoom()
+		} else {
+			cursorContentPos = clampToContent(cursorContentPos)
+		}
 		positionCursorOverlay()
 		clearToolbarModifiers(sendToHost: true)
 		keyboardAccessoriesView = nil
@@ -586,8 +606,10 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 
 	private func streamViewportLayout(in bounds: CGRect) -> StreamViewport.Layout {
 		if let layoutView = view as? StreamLayoutView {
-			return StreamViewport.layout(in: bounds, partiallyOpen: !layoutView.foldFrames.isEmpty,
+			var layout = StreamViewport.layout(in: bounds, partiallyOpen: !layoutView.foldFrames.isEmpty,
 				folds: layoutView.foldFrames, occlusions: layoutView.occlusionFrames)
+			if adaptive, layout.posture == .flat { layout.videoFrame = bounds }
+			return layout
 		}
 		return StreamViewport.layout(in: bounds, partiallyOpen: false, folds: [])
 	}
@@ -602,7 +624,10 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		scheduleClientResolution(for: layout.videoFrame.size, scale: displayScale)
 	}
 
+	private var adaptiveTarget = AdaptiveTarget()
+
 	func clientPixels(for size: CGSize, scale: CGFloat) -> CGSize? {
+		if adaptive { return adaptiveTarget.resolve(AdaptiveDisplay.innerPixels(view.window)) }
 		var area = size
 		if let window = view.window, let layout = lastViewportLayout {
 			area = StreamViewport.clientArea(layout: layout, window: window.bounds.size,
@@ -614,15 +639,36 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 	func manualResolution(_ choice: ParsecResolution) {
 		cancelResolution()
 		guard let bridge = resolutionBridge, bridge === (CParsec.parsecImpl as? ParsecSDKBridge) else { return }
-		let size = CGSize(width: choice.width, height: choice.height)
+		let size: CGSize
+		if adaptive && choice == .client {
+			guard let target = adaptiveTarget.resolve(AdaptiveDisplay.innerPixels(view.window)) else {
+				bridge.resolutionGate = ResolutionGate()
+				resolutionStatus.requested = nil
+				DataManager.model.resolutionX = 0
+				DataManager.model.resolutionY = 0
+				return
+			}
+			size = target
+		} else {
+			size = CGSize(width: choice.width, height: choice.height)
+		}
 		bridge.resolutionGate.record(size, now: ProcessInfo.processInfo.systemUptime)
 		resolutionStatus.requested = choice == .client ? size : nil
-		DataManager.model.resolutionX = choice.width
-		DataManager.model.resolutionY = choice.height
+		DataManager.model.resolutionX = Int(size.width)
+		DataManager.model.resolutionY = Int(size.height)
 	}
 
 	private func scheduleClientResolution(for size: CGSize, scale: CGFloat) {
-		guard let pixels = clientPixels(for: size, scale: scale) else { cancelResolution(); return }
+		guard let pixels = clientPixels(for: size, scale: scale) else {
+			cancelResolution()
+			if adaptive, isStreamVisible, view.window?.windowScene?.activationState == .foregroundActive,
+				let bridge = resolutionBridge, bridge === (CParsec.parsecImpl as? ParsecSDKBridge),
+				bridge.needsInitialPreferences {
+				// Keep the reported host mode while applying the session's bitrate and FPS.
+				bridge.updateHostVideoConfig()
+			}
+			return
+		}
 		ParsecResolution.updateClientResolution(width: Int(pixels.width), height: Int(pixels.height))
 		if resolutionBridge?.resolutionGate.requested == pixels { cancelResolution() }
 		resolutionUpdate.schedule { [weak self] in self?.applyStableResolution(pixels) }
@@ -660,7 +706,7 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 			resolutionStatus.requested = pixels
 			return
 		}
-		if rateChanged { bridge.updateHostVideoConfig() }
+		if (rateChanged && !adaptive) || (adaptive && bridge.needsInitialPreferences) { bridge.updateHostVideoConfig() }
 	}
 
 	@objc private func sceneDidBecomeActive(_ notification: Notification) {
@@ -949,6 +995,15 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 
             // Allow scrolling past current bottom to see hidden content
             scrollView.contentInset.bottom = height
+			if adaptive && (fullscreen || scrollView.zoomScale > 1) {
+				pinnedToKeyboard = false
+				scrollView.contentInset.top = 0
+				updatePanHandle()
+				centerViewportOnCursorPos()
+				positionCursorOverlay()
+				onKeyboardVisibilityChanged?(true)
+				return
+			}
 
 			if scrollView.zoomScale <= 1.0, let shift = pictureShiftAboveKeyboard(height - accessoryClearBand) {
 				pinnedToKeyboard = true
@@ -1032,6 +1087,12 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 			panStartOffset = scrollView.contentOffset
 		}
 		let t = gesture.translation(in: view)
+		if adaptive {
+			let target = CGPoint(x: panStartOffset.x - t.x, y: panStartOffset.y - t.y)
+			scrollView.setContentOffset(clampedDesktopOffset(target), animated: false)
+			positionCursorOverlay()
+			return
+		}
 		let maxX = max(0, scrollView.contentSize.width - scrollView.bounds.width)
 		let maxY = max(0, scrollView.contentSize.height - scrollView.bounds.height + scrollView.contentInset.bottom)
 		let x = min(max(0, panStartOffset.x - t.x), maxX)
@@ -1041,6 +1102,13 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 	}
 
 	@objc func handlePanHandleDoubleTap(_ gesture: UITapGestureRecognizer) {
+		if adaptive {
+			let upper = clampedDesktopOffset(CGPoint(x: scrollView.contentOffset.x, y: -.greatestFiniteMagnitude))
+			let lower = clampedDesktopOffset(CGPoint(x: scrollView.contentOffset.x, y: .greatestFiniteMagnitude))
+			let target = scrollView.contentOffset.y < (upper.y + lower.y) / 2 ? lower : upper
+			scrollView.setContentOffset(target, animated: true)
+			return
+		}
 		let maxY = max(0, scrollView.contentSize.height - scrollView.bounds.height + scrollView.contentInset.bottom)
 		let y: CGFloat = scrollView.contentOffset.y < maxY / 2 ? maxY : 0
 		scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: y), animated: true)
@@ -1060,6 +1128,14 @@ class ParsecViewController: UIViewController, UIScrollViewDelegate, ParsecTouchI
 		updateTrackpadControls()
 		guard scrollView != nil else { return }
 		setPanHandleVisible(false)
+		if adaptive {
+			pinnedToKeyboard = false
+			scrollView.contentInset = .zero
+			scrollView.setContentOffset(clampedDesktopOffset(scrollView.contentOffset), animated: false)
+			positionCursorOverlay()
+			onKeyboardVisibilityChanged?(false)
+			return
+		}
 		if pinnedToKeyboard {
 			pinnedToKeyboard = false
 			scrollView.contentInset = .zero
@@ -1514,6 +1590,20 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 		let oldZoom = scrollView.zoomScale
 		let newZoom = min(max(targetScale, scrollView.minimumZoomScale), scrollView.maximumZoomScale)
 		guard abs(newZoom - oldZoom) > 0.0001 else { return }
+		if adaptive {
+			relativeDesktopZoom = newZoom / desktopBaseZoom
+			scrollView.zoomScale = newZoom
+			if pinnedToKeyboard {
+				pinnedToKeyboard = false
+				scrollView.contentInset.top = 0
+			}
+			setPanHandleAxes()
+			updatePanHandle()
+			centerViewportOnCursorPos()
+			positionCursorOverlay()
+			updateRenderScale()
+			return
+		}
 		let off = scrollView.contentOffset
 		let localAnchor = tabletopTouchpadGesture
 			? CGPoint(x: scrollView.bounds.width / 2, y: scrollView.bounds.height / 2)
@@ -1683,7 +1773,7 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 	// Slides the viewport so the host cursor stays centered on screen while zoomed in,
 	// clamped so the cursor can still reach the true edges of the host screen.
 	func centerViewportOnCursorPos() {
-		guard scrollView.zoomScale > 1.0 else { return }
+		guard scrollView.zoomScale > 1.0 || (adaptive && fullscreen) else { return }
 		let zoom = scrollView.zoomScale
 		let bottomInset = keyboardVisible ? keyboardHeight : 0.0
 		let visibleWidth = scrollView.bounds.width
@@ -1692,6 +1782,10 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 		let cursorY = cursorContentPos.y * zoom
 		var targetX = cursorX - visibleWidth / 2
 		var targetY = cursorY - visibleHeight / 2
+		if adaptive {
+			scrollView.setContentOffset(clampedDesktopOffset(CGPoint(x: targetX, y: targetY)), animated: false)
+			return
+		}
 		let maxX = max(0, scrollView.contentSize.width - scrollView.bounds.width)
 		let maxY = max(0, scrollView.contentSize.height - scrollView.bounds.height + bottomInset)
 		targetX = min(max(0, targetX), maxX)
@@ -1722,7 +1816,8 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 		let maxX = max(0, scrollView.contentSize.width - scrollView.bounds.width)
 		let maxY = max(0, scrollView.contentSize.height - scrollView.bounds.height + bottomInset)
 		let off = scrollView.contentOffset
-		let next = CGPoint(x: min(max(0, off.x + v.x * dt), maxX), y: min(max(0, off.y + v.y * dt), maxY))
+		let target = CGPoint(x: off.x + v.x * dt, y: off.y + v.y * dt)
+		let next = adaptive ? clampedDesktopOffset(target) : CGPoint(x: min(max(0, target.x), maxX), y: min(max(0, target.y), maxY))
 		guard next != off else { return false }
 		scrollView.setContentOffset(next, animated: false)
 		cursorContentPos = clampToContent(contentView.convert(edgeScrollPoint, from: view))
@@ -1731,7 +1826,56 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 		return true
 	}
 
+	func setFullscreen(_ value: Bool) {
+		guard adaptive, value != fullscreen else { return }
+		fullscreen = value
+		AdaptiveDisplay.setFullscreen(value, fullscreenHostID)
+		relativeDesktopZoom = 1
+		applyAdaptiveDesktopZoom()
+	}
+
+	private func applyAdaptiveDesktopZoom() {
+		guard adaptive, let scrollView = scrollView, contentView != nil,
+			scrollView.bounds.width > 0, scrollView.bounds.height > 0 else { return }
+		let decoded = CGSize(width: CGFloat(CParsec.hostWidth), height: CGFloat(CParsec.hostHeight))
+		decodedDesktopSize = decoded
+		desktopBaseZoom = fullscreen ? StreamViewport.fillScale(host: decoded, viewport: scrollView.bounds.size) : 1
+		// The fill factor is independent of the user's additional pinch magnification.
+		scrollView.minimumZoomScale = 1
+		scrollView.maximumZoomScale = desktopBaseZoom * 5
+		scrollView.minimumZoomScale = desktopBaseZoom
+		scrollView.setZoomScale(desktopBaseZoom * relativeDesktopZoom, animated: false)
+		if fullscreen || scrollView.zoomScale > 1 {
+			centerViewportOnCursorPos()
+		} else {
+			scrollView.setContentOffset(clampedDesktopOffset(.zero), animated: false)
+		}
+		setPanHandleAxes()
+		positionCursorOverlay()
+		updateRenderScale()
+	}
+
+	private func clampedDesktopOffset(_ point: CGPoint) -> CGPoint {
+		let host = CGSize(width: CGFloat(CParsec.hostWidth), height: CGFloat(CParsec.hostHeight))
+		let size = contentView.bounds.size
+		guard host.width > 0, host.height > 0, size.width > 0, size.height > 0 else { return .zero }
+		let fit = min(size.width / host.width, size.height / host.height)
+		let picture = CGRect(x: (size.width - host.width * fit) / 2,
+			y: (size.height - host.height * fit) / 2, width: host.width * fit, height: host.height * fit)
+		let zoom = scrollView.zoomScale
+		let visibleHeight = max(1, scrollView.bounds.height - (keyboardVisible ? keyboardHeight : 0))
+		func offset(_ value: CGFloat, start: CGFloat, length: CGFloat, visible: CGFloat) -> CGFloat {
+			let minimum = start * zoom
+			let maximum = (start + length) * zoom - visible
+			if maximum < minimum { return (minimum + maximum) / 2 }
+			return min(maximum, max(minimum, value))
+		}
+		return CGPoint(x: offset(point.x, start: picture.minX, length: picture.width, visible: scrollView.bounds.width),
+			y: offset(point.y, start: picture.minY, length: picture.height, visible: visibleHeight))
+	}
+
 	func setDesktopFill(_ fill: Bool) {
+		if adaptive { setFullscreen(fill); return }
 		guard let scrollView = scrollView else { return }
 		let size = scrollView.bounds.size
 		let host = CGSize(width: CGFloat(CParsec.hostWidth), height: CGFloat(CParsec.hostHeight))
@@ -1744,7 +1888,8 @@ extension ParsecViewController: UIGestureRecognizerDelegate {
 
 	func setZoomEnabled(_ enabled: Bool) {
 		// Pinch is driven manually in touchOverlay; just gate it with this flag.
-		zoomEnabled = enabled
+		zoomEnabled = adaptive || enabled
+		if adaptive { return }
 		guard !enabled, scrollView.zoomScale > 1.0 else { return }
 		UIView.animate(withDuration: 0.25, animations: {
 			self.scrollView.zoomScale = 1.0

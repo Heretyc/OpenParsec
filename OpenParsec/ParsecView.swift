@@ -790,19 +790,30 @@ struct ParsecView: View {
 							.frame(maxWidth: .infinity)
 							.multilineTextAlignment(.center)
 					}
-					Button {
-						parsecViewController.setDesktopFill((parsecViewController.scrollView?.zoomScale ?? 1) <= 1.01)
-						showMenu = false
-					} label: {
-						Label((parsecViewController.scrollView?.zoomScale ?? 1) > 1.01 ? "Fit Desktop" : "Fill Display",
-							systemImage: "arrow.up.left.and.arrow.down.right")
-							.frame(maxWidth: .infinity, minHeight: 44)
-					}
-					Button(action: toggleZoom) {
-						Text("Pinch to Zoom: \(zoomEnabled ? "ON" : "OFF")")
-							.padding(8)
-							.frame(maxWidth: .infinity)
-							.multilineTextAlignment(.center)
+					if parsecViewController.adaptive {
+						Button {
+							parsecViewController.setFullscreen(!parsecViewController.fullscreen)
+							showMenu = false
+						} label: {
+							Label("Fullscreen", systemImage: parsecViewController.fullscreen ? "checkmark.square" : "square")
+								.frame(maxWidth: .infinity, minHeight: 44)
+						}
+						.accessibilityValue(parsecViewController.fullscreen ? "On" : "Off")
+					} else {
+						Button {
+							parsecViewController.setDesktopFill((parsecViewController.scrollView?.zoomScale ?? 1) <= 1.01)
+							showMenu = false
+						} label: {
+							Label((parsecViewController.scrollView?.zoomScale ?? 1) > 1.01 ? "Fit Desktop" : "Fill Display",
+								systemImage: "arrow.up.left.and.arrow.down.right")
+								.frame(maxWidth: .infinity, minHeight: 44)
+						}
+						Button(action: toggleZoom) {
+							Text("Pinch to Zoom: \(zoomEnabled ? "ON" : "OFF")")
+								.padding(8)
+								.frame(maxWidth: .infinity)
+								.multilineTextAlignment(.center)
+						}
 					}
 					Button(action: toggleTouchMode) {
 						Text("Touch Mode: \(settingsStore.cursorMode == .direct ? "Direct" : "Touchpad")")
